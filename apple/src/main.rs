@@ -8,14 +8,17 @@
 //! residual. See ../../README.md for the full design.
 
 mod api;
+mod apns;
 mod config;
 mod crypto;
 mod devicecheck;
+mod dispatch;
 mod error;
 mod payload;
 mod ssrf;
 mod store;
 mod util;
+mod watcher;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -105,12 +108,23 @@ async fn main() {
         );
     }
 
-    if !config.apns_configured() {
-        tracing::warn!(
-            "APNs credentials are not configured — devices can register but no push will \
-             ever be sent. Set PUSH_APNS_* to enable delivery."
-        );
-    }
+    let apns_client = match apns::ApnsClient::new(&config) {
+        Ok(Some(client)) => Some(client),
+        Ok(None) => {
+            // Not fatal: devices can register, and delivery starts the
+            // moment credentials are configured and the service
+            // restarts. Degraded toward silence, never toward leaking.
+            tracing::warn!(
+                "APNs credentials are not configured — devices can register but no push \
+                 will ever be sent. Set PUSH_APNS_* to enable delivery."
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("APNs configuration error: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let bind_addr = config.bind_addr.clone();
     let stale_days = config.stale_days;
@@ -124,6 +138,12 @@ async fn main() {
         registrations_changed: tokio::sync::Notify::new(),
         register_window: std::sync::Mutex::new((time::OffsetDateTime::now_utc(), 0)),
     });
+
+    // Watcher → dispatcher pipe: relay tasks emit matched tags, the
+    // dispatcher turns them into jittered, collapsed pushes.
+    let (dispatch_tx, dispatch_rx) = tokio::sync::mpsc::channel::<String>(1024);
+    tokio::spawn(dispatch::Dispatcher::new(Arc::clone(&state), apns_client).run(dispatch_rx));
+    tokio::spawn(watcher::run_pool(Arc::clone(&state), dispatch_tx));
 
     // Daily sweep of registrations whose client stopped refreshing
     // them: an uninstalled app, a rotated token, a device gone quiet.
