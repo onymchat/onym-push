@@ -194,3 +194,82 @@ pub fn decrypt_from_storage(combined: &[u8], storage_key: &[u8; 32]) -> Result<V
         .decrypt(Nonce::from_slice(&combined[..12]), &combined[12..])
         .map_err(|_| "storage decryption failed".to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_encryption_round_trips() {
+        let key = [42u8; 32];
+        let encrypted = encrypt_for_storage(b"push-token-bytes", &key).unwrap();
+        // nonce(12) || ciphertext || tag(16)
+        assert_eq!(encrypted.len(), 12 + 16 + 16);
+        assert_eq!(decrypt_from_storage(&encrypted, &key).unwrap(), b"push-token-bytes");
+    }
+
+    #[test]
+    fn storage_decryption_refuses_the_wrong_key() {
+        let encrypted = encrypt_for_storage(b"secret", &[1u8; 32]).unwrap();
+        assert!(decrypt_from_storage(&encrypted, &[2u8; 32]).is_err());
+        assert!(decrypt_from_storage(&[0u8; 27], &[1u8; 32]).is_err());
+    }
+
+    #[test]
+    fn envelope_rejects_wrong_shapes() {
+        let secret = StaticSecret::from([3u8; 32]);
+        let mut envelope = TokenEnvelope {
+            ephemeral_public_key: crate::util::base64_encode(&[0u8; 31]),
+            nonce: crate::util::base64_encode(&[0u8; 12]),
+            ciphertext: crate::util::base64_encode(&[0u8; 4]),
+            authentication_tag: crate::util::base64_encode(&[0u8; 16]),
+        };
+        assert!(open_token_envelope(&envelope, &secret).is_err(), "31-byte key");
+        envelope.ephemeral_public_key = crate::util::base64_encode(&[0u8; 32]);
+        envelope.nonce = crate::util::base64_encode(&[0u8; 11]);
+        assert!(open_token_envelope(&envelope, &secret).is_err(), "11-byte nonce");
+    }
+
+    /// This envelope was sealed by running the iOS client's own
+    /// `PushTokenEnvelope.seal` (CryptoKit) against the server key
+    /// below — the cross-implementation proof that both sides agree on
+    /// the X25519 → HKDF(`onym-push-token-v1`) → AES-256-GCM scheme.
+    /// Regenerate from Swift, never by hand.
+    #[test]
+    fn envelope_sealed_by_the_swift_client_opens() {
+        let secret = StaticSecret::from([0x11u8; 32]);
+        let envelope = TokenEnvelope {
+            ephemeral_public_key: crate::util::base64_encode(
+                &hex::decode("4f92241343f3e16583ba4b44b2205922d4149a1122b646f4c6a6321cfd503926")
+                    .unwrap(),
+            ),
+            nonce: crate::util::base64_encode(&hex::decode("fcf4b38dd99af1c85a25f0f7").unwrap()),
+            ciphertext: crate::util::base64_encode(&hex::decode("0c8abae976be").unwrap()),
+            authentication_tag: crate::util::base64_encode(
+                &hex::decode("c22d3b0c0332573a004543e4f4710e49").unwrap(),
+            ),
+        };
+        assert_eq!(
+            open_token_envelope(&envelope, &secret).unwrap(),
+            hex::decode("0a0b0c0deeff").unwrap()
+        );
+    }
+
+    /// A different server key must fail authentication, not decrypt to
+    /// garbage.
+    #[test]
+    fn swift_envelope_refuses_the_wrong_server_key() {
+        let envelope = TokenEnvelope {
+            ephemeral_public_key: crate::util::base64_encode(
+                &hex::decode("4f92241343f3e16583ba4b44b2205922d4149a1122b646f4c6a6321cfd503926")
+                    .unwrap(),
+            ),
+            nonce: crate::util::base64_encode(&hex::decode("fcf4b38dd99af1c85a25f0f7").unwrap()),
+            ciphertext: crate::util::base64_encode(&hex::decode("0c8abae976be").unwrap()),
+            authentication_tag: crate::util::base64_encode(
+                &hex::decode("c22d3b0c0332573a004543e4f4710e49").unwrap(),
+            ),
+        };
+        assert!(open_token_envelope(&envelope, &StaticSecret::from([0x12u8; 32])).is_err());
+    }
+}

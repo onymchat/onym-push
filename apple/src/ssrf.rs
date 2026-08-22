@@ -200,3 +200,69 @@ fn is_global(addr: &IpAddr) -> bool {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalization_accepts_and_canonicalizes_sane_relays() {
+        assert_eq!(
+            normalize_relay_url("wss://Nostr.Onym.app").unwrap(),
+            "wss://nostr.onym.app"
+        );
+        assert_eq!(
+            normalize_relay_url("wss://relay.example.com/"),
+            Ok("wss://relay.example.com".into())
+        );
+        assert_eq!(
+            normalize_relay_url("wss://relay.example.com:443/inbox").unwrap(),
+            "wss://relay.example.com/inbox"
+        );
+    }
+
+    #[test]
+    fn normalization_refuses_everything_the_watcher_must_not_dial() {
+        for bad in [
+            "ws://relay.example.com",          // cleartext
+            "https://relay.example.com",       // not a websocket
+            "wss://127.0.0.1",                 // IP literal
+            "wss://[::1]",                     // IPv6 literal
+            "wss://relay.example.com:8080",    // non-443 port
+            "wss://user:pw@relay.example.com", // userinfo
+            "wss://relay.example.com/x?y=1",   // query
+            "wss://localhost",                 // single label
+            "wss://push",                      // bare container name
+            "wss://",                          // no host
+            "not a url",
+        ] {
+            assert!(normalize_relay_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn global_address_policy_rejects_internal_ranges() {
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254", // cloud metadata
+            "100.64.0.1",      // CGNAT
+            "198.18.0.1",      // benchmarking
+            "0.0.0.0",
+            "::1",
+            "fc00::1",   // ULA
+            "fe80::1",   // link-local
+            "2001:db8::1",
+            "::ffff:10.0.0.1", // v4-mapped private
+        ] {
+            let addr: IpAddr = private.parse().unwrap();
+            assert!(!is_global(&addr), "{private}");
+        }
+        for public in ["1.1.1.1", "142.250.74.110", "2606:4700::1111"] {
+            let addr: IpAddr = public.parse().unwrap();
+            assert!(is_global(&addr), "{public}");
+        }
+    }
+}

@@ -429,3 +429,224 @@ async fn validate_device(state: &AppState, device_token: Option<&[u8]>) -> Resul
         Err(Error::SignatureInvalid("Apple rejected the device token".into()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::testutil::{self, TestUser};
+
+    async fn call(state: &Arc<AppState>, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = router(Arc::clone(state))
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    const APNS_TOKEN: &[u8] = &[0x0a, 0x0b, 0x0c, 0x0d];
+
+    fn register_body(state: &AppState, user: &TestUser, subs: &[(&str, &[&str])]) -> Value {
+        let timestamp = util::format_timestamp(OffsetDateTime::now_utc());
+        register_body_at(state, user, subs, &timestamp)
+    }
+
+    fn register_body_at(
+        state: &AppState,
+        user: &TestUser,
+        subs: &[(&str, &[&str])],
+        timestamp: &str,
+    ) -> Value {
+        let envelope = testutil::seal_envelope(APNS_TOKEN, &state.envelope_public);
+        let wire_pairs: Vec<(String, String)> = subs
+            .iter()
+            .flat_map(|(tag, relays)| {
+                relays.iter().map(move |r| (tag.to_string(), r.to_string()))
+            })
+            .collect();
+        let digest = crate::payload::subscriptions_digest(&wire_pairs);
+        let signed = crate::payload::register(
+            None,
+            &user.key_reference(),
+            timestamp,
+            APNS_TOKEN,
+            &digest,
+        );
+        json!({
+            "userKey": user.key_reference(),
+            "timestamp": timestamp,
+            "signature": user.sign_base64(&signed),
+            "tokenEnvelope": {
+                "ephemeralPublicKey": envelope.ephemeral_public_key,
+                "nonce": envelope.nonce,
+                "ciphertext": envelope.ciphertext,
+                "authenticationTag": envelope.authentication_tag,
+            },
+            "subscriptions": subs.iter().map(|(tag, relays)| json!({
+                "tag": tag,
+                "relays": relays,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn unregister_body(state: &AppState, user: &TestUser, skew_secs: i64) -> Value {
+        let envelope = testutil::seal_envelope(APNS_TOKEN, &state.envelope_public);
+        let timestamp =
+            util::format_timestamp(OffsetDateTime::now_utc() + time::Duration::seconds(skew_secs));
+        let signed = crate::payload::unregister(
+            None,
+            &user.key_reference(),
+            &timestamp,
+            APNS_TOKEN,
+        );
+        json!({
+            "userKey": user.key_reference(),
+            "timestamp": timestamp,
+            "signature": user.sign_base64(&signed),
+            "tokenEnvelope": {
+                "ephemeralPublicKey": envelope.ephemeral_public_key,
+                "nonce": envelope.nonce,
+                "ciphertext": envelope.ciphertext,
+                "authenticationTag": envelope.authentication_tag,
+            },
+        })
+    }
+
+    const TAG: &str = "a1b2c3d4e5f60718";
+
+    #[tokio::test]
+    async fn a_valid_registration_is_stored_and_answered_with_an_expiry() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]);
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(answer["expiresAt"].is_string());
+
+        let devices = state.store.devices_for_tag(TAG).unwrap();
+        assert_eq!(devices.len(), 1);
+        // The stored token is encrypted, not the raw bytes.
+        assert_ne!(devices[0].1, APNS_TOKEN);
+        assert_eq!(
+            crate::crypto::decrypt_from_storage(&devices[0].1, &state.storage_key).unwrap(),
+            APNS_TOKEN
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_signature_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let mut body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]);
+        // Signed by a different key than the one presented.
+        let other = TestUser::new(2);
+        body["userKey"] = json!(other.key_reference());
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer["error"], "signature_invalid");
+    }
+
+    #[tokio::test]
+    async fn a_stale_timestamp_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let stale = util::format_timestamp(OffsetDateTime::now_utc() - time::Duration::hours(2));
+        let body = register_body_at(&state, &user, &[(TAG, &["wss://nostr.onym.app"])], &stale);
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer["error"], "signature_invalid");
+    }
+
+    #[tokio::test]
+    async fn a_replayed_signature_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]);
+        let (first, _) = call(&state, "/v1/register", body.clone()).await;
+        assert_eq!(first, StatusCode::OK);
+        let (replay, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(replay, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer["error"], "signature_invalid");
+    }
+
+    #[tokio::test]
+    async fn malformed_tags_and_relays_are_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+
+        let (status, answer) =
+            call(&state, "/v1/register", register_body(&state, &user, &[("not-a-tag", &["wss://nostr.onym.app"])])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+
+        let (status, answer) =
+            call(&state, "/v1/register", register_body(&state, &user, &[(TAG, &["ws://nostr.onym.app"])])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(answer["error"], "relay_invalid");
+    }
+
+    #[tokio::test]
+    async fn the_per_device_tag_cap_holds() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        // test_config allows 4 tags; present 5.
+        let tags: Vec<String> = (0..5).map(|i| format!("{i:016x}")).collect();
+        let subs: Vec<(&str, &[&str])> =
+            tags.iter().map(|t| (t.as_str(), ["wss://nostr.onym.app"].as_slice())).collect();
+        let (status, answer) = call(&state, "/v1/register", register_body(&state, &user, &subs)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(answer["error"], "capacity");
+    }
+
+    #[tokio::test]
+    async fn unregister_deletes_and_is_idempotent() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let (status, _) = call(
+            &state,
+            "/v1/register",
+            register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call(&state, "/v1/unregister", unregister_body(&state, &user, 0)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(state.store.devices_for_tag(TAG).unwrap().is_empty());
+
+        // Unregistering again converges rather than erroring. (A
+        // distinct timestamp, as any real retry after a beat would
+        // carry — an identical-second retry reuses the same signature
+        // bytes and is refused as a replay, which is the single-use
+        // rule doing its job.)
+        let (status, _) = call(&state, "/v1/unregister", unregister_body(&state, &user, 1)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_registration_key_is_served() {
+        let state = testutil::make_state(testutil::test_config());
+        let response = router(Arc::clone(&state))
+            .oneshot(Request::get("/v1/registration-key").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value["publicKey"],
+            util::base64_encode(state.envelope_public.as_bytes())
+        );
+    }
+}

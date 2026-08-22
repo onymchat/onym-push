@@ -156,6 +156,23 @@ struct PendingPush {
     is_retry: bool,
 }
 
+/// The one effect the dispatcher has on the world, as a seam: the
+/// production sink is the APNs client, tests record instead of
+/// sending.
+pub trait WakeSink: Send + Sync + 'static {
+    fn send_wake(
+        &self,
+        device_token_hex: &str,
+        collapse_id: &str,
+    ) -> impl std::future::Future<Output = PushResult> + Send;
+}
+
+impl WakeSink for ApnsClient {
+    async fn send_wake(&self, device_token_hex: &str, collapse_id: &str) -> PushResult {
+        ApnsClient::send_wake(self, device_token_hex, collapse_id).await
+    }
+}
+
 /// What a completed send task reports back to the main loop, which
 /// owns all Store bookkeeping.
 struct Completed {
@@ -163,17 +180,17 @@ struct Completed {
     result: PushResult,
 }
 
-pub struct Dispatcher {
+pub struct Dispatcher<S: WakeSink> {
     state: Arc<AppState>,
-    apns: Option<Arc<ApnsClient>>,
+    apns: Option<Arc<S>>,
     /// The storage key, HKDF-extracted once at construction; collapse
     /// ids are per-(device, tag) expansions of it. The raw AEAD key is
     /// never reused directly across primitives.
     collapse_kdf: Hkdf<Sha256>,
 }
 
-impl Dispatcher {
-    pub fn new(state: Arc<AppState>, apns: Option<ApnsClient>) -> Self {
+impl<S: WakeSink> Dispatcher<S> {
+    pub fn new(state: Arc<AppState>, apns: Option<S>) -> Self {
         let collapse_kdf = Hkdf::<Sha256>::new(Some(b"onym-push"), &state.storage_key);
         Self { state, apns: apns.map(Arc::new), collapse_kdf }
     }
@@ -412,7 +429,7 @@ impl Dispatcher {
     /// fire time, through the same (tag, relay)-scoped query that
     /// enqueued it: an unregister during the delay means no push, not
     /// a push to a deleted registration. `None` means nothing to send.
-    fn prepare(&self, push: &PendingPush) -> Option<(Arc<ApnsClient>, String, String)> {
+    fn prepare(&self, push: &PendingPush) -> Option<(Arc<S>, String, String)> {
         let apns = self.apns.as_ref()?;
         let devices = match blocking(|| {
             self.state.store.devices_for_tag_on_relay(&push.tag, &push.relay_url)
@@ -496,4 +513,174 @@ fn retry_delay(floor_and_jitter: Duration, retry_after: Option<Duration>) -> Dur
 /// The coarse epoch mixed into collapse-id derivation: a day counter.
 fn collapse_epoch(unix_now: u64) -> u64 {
     unix_now / 86_400
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::testutil;
+
+    const RELAY_A: &str = "wss://nostr.onym.app";
+    const RELAY_B: &str = "wss://relay.example.com";
+
+    /// Records wakes instead of sending them; answers from a script,
+    /// then Success forever.
+    struct RecordingSink {
+        wakes: Arc<Mutex<Vec<(String, String)>>>,
+        answers: Mutex<VecDeque<PushResult>>,
+    }
+
+    impl WakeSink for RecordingSink {
+        async fn send_wake(&self, device_token_hex: &str, collapse_id: &str) -> PushResult {
+            self.wakes
+                .lock()
+                .unwrap()
+                .push((device_token_hex.to_string(), collapse_id.to_string()));
+            self.answers.lock().unwrap().pop_front().unwrap_or(PushResult::Success)
+        }
+    }
+
+    fn setup(answers: Vec<PushResult>) -> (
+        Arc<crate::api::AppState>,
+        tokio::sync::mpsc::Sender<(String, String)>,
+        Arc<Mutex<Vec<(String, String)>>>,
+    ) {
+        let state = testutil::make_state(testutil::test_config());
+        let encrypted =
+            crypto::encrypt_for_storage(b"\x0a\x0b", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .upsert_registration(
+                "dev1",
+                &encrypted,
+                &[("tag-a".to_string(), RELAY_A.to_string())],
+                100,
+            )
+            .unwrap();
+        let wakes = Arc::new(Mutex::new(Vec::new()));
+        let sink = RecordingSink {
+            wakes: Arc::clone(&wakes),
+            answers: Mutex::new(answers.into()),
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(Dispatcher::new(Arc::clone(&state), Some(sink)).run(rx));
+        (state, tx, wakes)
+    }
+
+    async fn send(tx: &tokio::sync::mpsc::Sender<(String, String)>, tag: &str, relay: &str) {
+        tx.send((tag.to_string(), relay.to_string())).await.unwrap();
+    }
+
+    /// A burst of matched events while a push is pending collapses to
+    /// one wake — per-message resolution never reaches Apple.
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_collapses_to_one_wake() {
+        let (_state, tx, wakes) = setup(vec![]);
+        for _ in 0..5 {
+            send(&tx, "tag-a", RELAY_A).await;
+        }
+        // Past the maximum jitter (15s) plus slack.
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let recorded = wakes.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        // The wake carries the hex token and an opaque 16-char
+        // collapse id — nothing else.
+        assert_eq!(recorded[0].0, "0a0b");
+        assert_eq!(recorded[0].1.len(), 16);
+        assert!(recorded[0].1.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    /// After the pending push fires, a new event is a new wake — the
+    /// collapse window is per pending push, not forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_event_wakes_again() {
+        let (_state, tx, wakes) = setup(vec![]);
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        send(&tx, "tag-a", RELAY_A).await;
+        // Min interval (5s) + jitter (≤15s) + slack.
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 2);
+    }
+
+    /// Dispatch is scoped to the relay the event arrived on: an event
+    /// seen on relay A wakes nobody whose only subscription for the
+    /// tag names relay B — a registered relay is not an oracle over
+    /// other relays' devices.
+    #[tokio::test(start_paused = true)]
+    async fn an_event_on_one_relay_does_not_wake_another_relays_device() {
+        let (state, tx, wakes) = setup(vec![]);
+        let encrypted =
+            crypto::encrypt_for_storage(b"\x0c\x0d", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .upsert_registration(
+                "dev2",
+                &encrypted,
+                &[("tag-a".to_string(), RELAY_B.to_string())],
+                100,
+            )
+            .unwrap();
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let recorded = wakes.lock().unwrap().clone();
+        // dev1 (subscribed via relay A) woke; dev2 (relay B only) did not.
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "0a0b");
+        // The same event arriving via relay B wakes dev2.
+        send(&tx, "tag-a", RELAY_B).await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        let recorded = wakes.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].0, "0c0d");
+    }
+
+    /// APNs 410 means the token is dead: the registration is deleted
+    /// and no further wakes go to it.
+    #[tokio::test(start_paused = true)]
+    async fn gone_deletes_the_registration() {
+        let (state, tx, wakes) = setup(vec![PushResult::Gone]);
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+        assert!(state.store.devices_for_tag_on_relay("tag-a", RELAY_A).unwrap().is_empty());
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+    }
+
+    /// A transient APNs refusal (429/503) earns exactly one delayed
+    /// retry — a second refusal is final, never a loop.
+    #[tokio::test(start_paused = true)]
+    async fn a_transient_refusal_earns_exactly_one_retry() {
+        let (_state, tx, wakes) = setup(vec![
+            PushResult::Retry("APNs 503".into()),
+            PushResult::Retry("APNs 503 again".into()),
+        ]);
+        send(&tx, "tag-a", RELAY_A).await;
+        // First attempt within jitter (≤15s)…
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+        // …its one retry lands ~30s later…
+        tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 2);
+        // …and the second refusal earns nothing further.
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 2);
+    }
+
+    /// An unregister during the jitter delay means silence, not a push
+    /// to a deleted registration.
+    #[tokio::test(start_paused = true)]
+    async fn unregistering_mid_delay_cancels_the_wake() {
+        let (state, tx, wakes) = setup(vec![]);
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        state.store.delete_device("dev1").unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert!(wakes.lock().unwrap().is_empty());
+    }
 }

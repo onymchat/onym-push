@@ -375,3 +375,105 @@ impl Store {
         Ok(inserted == 1)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+        entries.iter().map(|(t, r)| (t.to_string(), r.to_string())).collect()
+    }
+
+    #[test]
+    fn registration_is_a_replace_all_upsert() {
+        let store = Store::in_memory().unwrap();
+        store
+            .upsert_registration("dev1", b"enc1", &pairs(&[("tag-a", "wss://r1"), ("tag-b", "wss://r1")]), 100)
+            .unwrap();
+        // Rotation: a later registration with a different tag set fully
+        // replaces the earlier one — no stale tags survive.
+        store
+            .upsert_registration("dev1", b"enc2", &pairs(&[("tag-c", "wss://r2")]), 200)
+            .unwrap();
+
+        let map = store.relays_with_tags().unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["wss://r2"].iter().collect::<Vec<_>>(), ["tag-c"]);
+        assert!(store.devices_for_tag("tag-a").unwrap().is_empty());
+        let devices = store.devices_for_tag("tag-c").unwrap();
+        assert_eq!(devices, vec![("dev1".to_string(), b"enc2".to_vec())]);
+    }
+
+    #[test]
+    fn empty_subscriptions_keep_the_device_but_watch_nothing() {
+        let store = Store::in_memory().unwrap();
+        store.upsert_registration("dev1", b"enc", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.upsert_registration("dev1", b"enc", &[], 200).unwrap();
+        assert!(store.relays_with_tags().unwrap().is_empty());
+        // The device row survives, so a later registration is an
+        // update, not a new device.
+        assert!(store.delete_device("dev1").unwrap());
+    }
+
+    #[test]
+    fn deletion_cascades_and_is_idempotent() {
+        let store = Store::in_memory().unwrap();
+        store.upsert_registration("dev1", b"enc", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.set_last_pushed("dev1", "tag-a", 150).unwrap();
+        assert!(store.delete_device("dev1").unwrap());
+        assert!(!store.delete_device("dev1").unwrap());
+        assert!(store.devices_for_tag("tag-a").unwrap().is_empty());
+        assert_eq!(store.last_pushed_at("dev1", "tag-a").unwrap(), 0);
+    }
+
+    #[test]
+    fn dropped_tags_lose_their_push_bookkeeping() {
+        let store = Store::in_memory().unwrap();
+        store.upsert_registration("dev1", b"enc", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.set_last_pushed("dev1", "tag-a", 150).unwrap();
+        store.upsert_registration("dev1", b"enc", &pairs(&[("tag-b", "wss://r1")]), 200).unwrap();
+        assert_eq!(store.last_pushed_at("dev1", "tag-a").unwrap(), 0);
+    }
+
+    #[test]
+    fn relays_union_their_tags_across_devices() {
+        let store = Store::in_memory().unwrap();
+        store.upsert_registration("dev1", b"e1", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store
+            .upsert_registration("dev2", b"e2", &pairs(&[("tag-b", "wss://r1"), ("tag-b", "wss://r2")]), 100)
+            .unwrap();
+        let map = store.relays_with_tags().unwrap();
+        assert_eq!(map["wss://r1"].len(), 2);
+        assert_eq!(map["wss://r2"].len(), 1);
+        assert_eq!(
+            store.distinct_relays().unwrap().into_iter().collect::<Vec<_>>(),
+            ["wss://r1", "wss://r2"]
+        );
+    }
+
+    #[test]
+    fn stale_devices_are_swept_and_refreshes_protect_them() {
+        let store = Store::in_memory().unwrap();
+        store.upsert_registration("old", b"e1", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.upsert_registration("live", b"e2", &pairs(&[("tag-b", "wss://r1")]), 100).unwrap();
+        // A re-registration bumps refreshed_at, which is the liveness
+        // signal the sweep keys on.
+        store.upsert_registration("live", b"e2", &pairs(&[("tag-b", "wss://r1")]), 500).unwrap();
+        assert_eq!(store.delete_stale(400).unwrap(), 1);
+        assert!(store.devices_for_tag("tag-a").unwrap().is_empty());
+        assert_eq!(store.devices_for_tag("tag-b").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn signatures_are_single_use_and_the_table_stays_bounded() {
+        let store = Store::in_memory().unwrap();
+        assert!(store.claim_signature("sig-a", 100, 0).unwrap());
+        // A replay presents the same signature bytes.
+        assert!(!store.claim_signature("sig-a", 101, 0).unwrap());
+        assert!(store.claim_signature("sig-b", 102, 0).unwrap());
+        // Entries older than the retention cutoff are swept — and a
+        // swept signature is claimable again, which is safe because the
+        // skew check refuses anything that old before this is reached.
+        assert!(store.claim_signature("sig-a", 1000, 999).unwrap());
+    }
+}
