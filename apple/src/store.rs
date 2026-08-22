@@ -1,0 +1,253 @@
+//! Durable state: devices, their tag/relay subscriptions, per-(device,
+//! tag) push bookkeeping, and the single-use session signature table.
+//!
+//! SQLite, because a single droplet serves every registered device and
+//! the whole dataset is small. Deliberately NOT stored: user keys,
+//! identity linkage, request IPs, or anything finer than the
+//! registration and push timestamps the expiry and collapse logic
+//! need.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::error::Error;
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: &str) -> Result<Self, Error> {
+        let conn = Connection::open(path)
+            .map_err(|e| Error::Internal(format!("open store at {path}: {e}")))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| Error::Internal(format!("set WAL: {e}")))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| Error::Internal(format!("set busy_timeout: {e}")))?;
+        conn.pragma_update(None, "foreign_keys", "ON").ok();
+        let store = Self { conn: Mutex::new(conn) };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Result<Self, Error> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| Error::Internal(format!("open in-memory store: {e}")))?;
+        conn.pragma_update(None, "foreign_keys", "ON").ok();
+        let store = Self { conn: Mutex::new(conn) };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// Create the schema, then bring an existing store up to it.
+    ///
+    /// `CREATE TABLE IF NOT EXISTS` is a no-op against a table that
+    /// already exists, so any column added to a definition below must
+    /// ALSO be added additively down here (`ALTER TABLE ... ADD
+    /// COLUMN`), or it never reaches a store an earlier build created —
+    /// the moderation backend's README documents how that kills a
+    /// deployment.
+    fn migrate(&self) -> Result<(), Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS devices (
+                device_id       TEXT PRIMARY KEY,
+                encrypted_token BLOB NOT NULL,
+                created_at      INTEGER NOT NULL,
+                refreshed_at    INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                device_id  TEXT NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+                tag        TEXT NOT NULL,
+                relay_url  TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (device_id, tag, relay_url)
+            );
+            CREATE INDEX IF NOT EXISTS idx_subs_relay_tag ON subscriptions(relay_url, tag);
+            CREATE INDEX IF NOT EXISTS idx_subs_tag ON subscriptions(tag);
+
+            CREATE TABLE IF NOT EXISTS push_state (
+                device_id      TEXT NOT NULL,
+                tag            TEXT NOT NULL,
+                last_pushed_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (device_id, tag)
+            );
+
+            CREATE TABLE IF NOT EXISTS seen_signatures (
+                signature TEXT PRIMARY KEY,
+                seen_at   INTEGER NOT NULL
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    // ─── Registration ────────────────────────────────────────────────
+
+    /// Replace-all upsert: the client always sends its full desired
+    /// subscription set, so tag rotation, identity deletion, and relay
+    /// changes are all this one idempotent call. An empty `subs` keeps
+    /// the device row (push stays enabled) with nothing watched.
+    pub fn upsert_registration(
+        &self,
+        device_id: &str,
+        encrypted_token: &[u8],
+        subs: &[(String, String)],
+        now: i64,
+    ) -> Result<(), Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO devices (device_id, encrypted_token, created_at, refreshed_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(device_id) DO UPDATE SET
+                 encrypted_token = excluded.encrypted_token,
+                 refreshed_at = excluded.refreshed_at",
+            params![device_id, encrypted_token, now],
+        )?;
+        tx.execute("DELETE FROM subscriptions WHERE device_id = ?1", params![device_id])?;
+        for (tag, relay_url) in subs {
+            tx.execute(
+                "INSERT OR IGNORE INTO subscriptions (device_id, tag, relay_url, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![device_id, tag, relay_url, now],
+            )?;
+        }
+        // Bookkeeping for tags this device no longer watches is dead
+        // weight; sweep it inside the same transaction.
+        tx.execute(
+            "DELETE FROM push_state WHERE device_id = ?1
+             AND tag NOT IN (SELECT tag FROM subscriptions WHERE device_id = ?1)",
+            params![device_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns whether the device existed.
+    pub fn delete_device(&self, device_id: &str) -> Result<bool, Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM push_state WHERE device_id = ?1", params![device_id])?;
+        let deleted = tx.execute("DELETE FROM devices WHERE device_id = ?1", params![device_id])?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    // ─── Watcher queries ─────────────────────────────────────────────
+
+    /// Every relay with at least one registered tag, with the tag set
+    /// to watch on it. Drives the relay pool.
+    pub fn relays_with_tags(&self) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT relay_url, tag FROM subscriptions")?;
+        let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (relay, tag) = row?;
+            map.entry(relay).or_default().insert(tag);
+        }
+        Ok(map)
+    }
+
+    /// Distinct relays currently watched, for the global cap.
+    pub fn distinct_relays(&self) -> Result<BTreeSet<String>, Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT DISTINCT relay_url FROM subscriptions")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut set = BTreeSet::new();
+        for row in rows {
+            set.insert(row?);
+        }
+        Ok(set)
+    }
+
+    /// Devices subscribed to a tag on any relay: `(device_id,
+    /// encrypted_token)`. The dispatcher pushes per device, not per
+    /// relay — an event seen on two relays is one notification.
+    pub fn devices_for_tag(&self, tag: &str) -> Result<Vec<(String, Vec<u8>)>, Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT d.device_id, d.encrypted_token
+             FROM subscriptions s JOIN devices d ON d.device_id = s.device_id
+             WHERE s.tag = ?1",
+        )?;
+        let rows = stmt.query_map(params![tag], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    // ─── Push bookkeeping ────────────────────────────────────────────
+
+    pub fn last_pushed_at(&self, device_id: &str, tag: &str) -> Result<i64, Error> {
+        let conn = self.conn.lock().unwrap();
+        let value = conn
+            .query_row(
+                "SELECT last_pushed_at FROM push_state WHERE device_id = ?1 AND tag = ?2",
+                params![device_id, tag],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.unwrap_or(0))
+    }
+
+    pub fn set_last_pushed(&self, device_id: &str, tag: &str, now: i64) -> Result<(), Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO push_state (device_id, tag, last_pushed_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(device_id, tag) DO UPDATE SET last_pushed_at = excluded.last_pushed_at",
+            params![device_id, tag, now],
+        )?;
+        Ok(())
+    }
+
+    // ─── Hygiene ─────────────────────────────────────────────────────
+
+    /// Drop devices not refreshed since the cutoff. The client
+    /// re-registers periodically while push is enabled, so anything
+    /// this old is an uninstalled app or a rotated token.
+    pub fn delete_stale(&self, refreshed_before: i64) -> Result<usize, Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM push_state WHERE device_id IN
+             (SELECT device_id FROM devices WHERE refreshed_at < ?1)",
+            params![refreshed_before],
+        )?;
+        let deleted =
+            tx.execute("DELETE FROM devices WHERE refreshed_at < ?1", params![refreshed_before])?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// A signed session is single-use: the first presentation of a
+    /// signature claims it, a replay finds it claimed. Entries older
+    /// than the freshness window are swept, so the table stays bounded
+    /// — a signature that old is rejected on skew anyway.
+    pub fn claim_signature(
+        &self,
+        signature: &str,
+        now: i64,
+        retain_before: i64,
+    ) -> Result<bool, Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM seen_signatures WHERE seen_at < ?1", params![retain_before])?;
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO seen_signatures (signature, seen_at) VALUES (?1, ?2)",
+            params![signature, now],
+        )?;
+        Ok(inserted == 1)
+    }
+}
