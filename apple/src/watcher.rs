@@ -1070,13 +1070,37 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// The REQ filter asks for the inbox kinds, but the filter is a
+    /// request, not a guarantee: an event of any other kind must not
+    /// dispatch, however well its tags match.
+    #[tokio::test]
+    async fn a_wrong_kind_event_does_not_dispatch() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let watched: BTreeSet<String> = ["aa".to_string()].into();
+        for wrong in [
+            r#"["EVENT","push",{"id":"w1","kind":1,"tags":[["t","aa"]]}]"#,
+            r#"["EVENT","push",{"id":"w2","kind":30023,"tags":[["t","aa"]]}]"#,
+            r#"["EVENT","push",{"id":"w3","tags":[["t","aa"]]}]"#, // no kind at all
+        ] {
+            handle_event(wrong, RELAY, &watched, &tx, &seen).await;
+        }
+        assert!(rx.try_recv().is_err());
+        // The same tag on a real inbox kind still dispatches — and the
+        // wrong-kind events above consumed no dedupe slot.
+        handle_event(&event("w1", &["aa"]), RELAY, &watched, &tx, &seen).await;
+        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string()));
+    }
+
     #[test]
     fn the_event_id_lru_is_bounded() {
         let mut seen = SeenEvents::default();
-        for i in 0..1100 {
+        for i in 0..5100 {
             assert!(seen.insert(&format!("e{i}")));
         }
-        assert_eq!(seen.set.len(), 1000);
+        // Sized against the 600s reconnect lookback, so a replayed gap
+        // cannot evict its own ids mid-replay.
+        assert_eq!(seen.set.len(), 5000);
         // The oldest ids fell out and are treated as fresh again —
         // bounded memory beats perfect dedup for a wake signal.
         assert!(seen.insert("e0"));

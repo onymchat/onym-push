@@ -233,6 +233,7 @@ mod tests {
             "wss://relay.example.com/x?y=1",   // query
             "wss://localhost",                 // single label
             "wss://push",                      // bare container name
+            "wss://relay.example.com.",        // trailing dot
             "wss://",                          // no host
             "not a url",
         ] {
@@ -251,6 +252,8 @@ mod tests {
             "100.64.0.1",      // CGNAT
             "198.18.0.1",      // benchmarking
             "0.0.0.0",
+            "0.0.0.1",       // "this network" 0.0.0.0/8, beyond all-zeros
+            "0.255.255.255",
             "224.0.0.251",   // v4 multicast (mDNS)
             "239.255.255.250",
             "240.0.0.1",     // reserved
@@ -259,6 +262,7 @@ mod tests {
             "::1",
             "fc00::1",   // ULA
             "fe80::1",   // link-local
+            "fec0::1",   // site-local (deprecated, still answered)
             "ff02::1",   // v6 multicast
             "2001:db8::1",
             "::ffff:10.0.0.1", // v4-mapped private
@@ -291,5 +295,11 @@ mod tests {
         // Teredo (2001:0000) is distinguished from the neighbouring
         // documentation range (2001:0db8), which stays non-global.
         assert!(!is_global(&"2001:db8::f5ff:fffe".parse::<IpAddr>().unwrap()));
+        // Deprecated IPv4-compatible ::a.b.c.d — judged by the v4 it
+        // embeds; `::` and `::1` are not decomposed.
+        assert!(!is_global(&"::10.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_global(&"::0.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_global(&"::127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(is_global(&"::1.1.1.1".parse::<IpAddr>().unwrap()));
     }
 }

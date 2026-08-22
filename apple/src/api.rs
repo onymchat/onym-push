@@ -623,6 +623,26 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{answer}");
     }
 
+    /// The per-tag relay cap counts distinct relays per distinct TAG,
+    /// not per entry: the same tag split across four entries with one
+    /// relay each is four relays for that tag, and a cap of two
+    /// refuses it. (Refused before any crypto or DNS, so the fake
+    /// domains never resolve.)
+    #[tokio::test]
+    async fn the_per_tag_relay_cap_counts_across_split_entries() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let relays: Vec<String> =
+            (1..=4).map(|i| format!("wss://r{i}.example.com")).collect();
+        let singles: Vec<[&str; 1]> = relays.iter().map(|r| [r.as_str()]).collect();
+        let subs: Vec<(&str, &[&str])> =
+            singles.iter().map(|r| (TAG, r.as_slice())).collect();
+        let (status, answer) =
+            call(&state, "/v1/register", register_body(&state, &user, &subs)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(answer["error"], "capacity");
+    }
+
     /// A transient refusal must not burn the single-use signature:
     /// once the cause is gone, resubmitting the IDENTICAL body
     /// succeeds. Exercised with the global relay cap — the same
@@ -637,7 +657,7 @@ mod tests {
         // overflowing a zero cap for everyone.
         state
             .store
-            .upsert_registration(
+            .seed_registration(
                 "other-device",
                 b"enc",
                 &[("00ff00ff00ff00ff".to_string(), "wss://third.example.com".to_string())],

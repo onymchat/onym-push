@@ -199,6 +199,34 @@ pub fn decrypt_from_storage(combined: &[u8], storage_key: &[u8; 32]) -> Result<V
 mod tests {
     use super::*;
 
+    /// Key material is nobody else's to read: files 0600, directory
+    /// 0700, and a reload finds the same keys.
+    #[test]
+    fn key_material_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir()
+            .join(format!("onym-push-keys-{}", uuid::Uuid::new_v4()));
+        let (_, public_first) = load_or_create_keypair(&dir).unwrap();
+        let storage_first = load_or_create_storage_key(&dir).unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "data directory"
+        );
+        for name in ["x25519_private.key", "storage.key"] {
+            assert_eq!(
+                fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{name}"
+            );
+        }
+        // A second boot loads the same material back.
+        let (_, public_again) = load_or_create_keypair(&dir).unwrap();
+        assert_eq!(public_again.as_bytes(), public_first.as_bytes());
+        assert_eq!(load_or_create_storage_key(&dir).unwrap(), storage_first);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn storage_encryption_round_trips() {
         let key = [42u8; 32];

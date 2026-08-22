@@ -217,3 +217,18 @@ pub fn remint_permitted(last_forced: Option<Instant>, now: Instant) -> bool {
         Some(last) => now.duration_since(last) >= REMINT_FLOOR,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The full 403 path (clear cache, mint a fresh JWT, retry) needs
+    /// a live APNs and stays untested; this pins the seam it hangs on.
+    #[test]
+    fn only_403_invalidates_the_cached_bearer() {
+        assert!(status_invalidates_bearer(403));
+        for status in [200u16, 400, 404, 410, 429, 500, 503] {
+            assert!(!status_invalidates_bearer(status), "{status}");
+        }
+    }
+}
