@@ -197,3 +197,109 @@ pub fn decrypt_from_storage(combined: &[u8], storage_key: &[u8; 32]) -> Result<V
         .decrypt(Nonce::from_slice(&combined[..12]), &combined[12..])
         .map_err(|_| "storage decryption failed".to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Key material is nobody else's to read: files 0600, directory
+    /// 0700, and a reload finds the same keys.
+    #[test]
+    fn key_material_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir()
+            .join(format!("onym-push-google-keys-{}", uuid::Uuid::new_v4()));
+        let (_, public_first) = load_or_create_keypair(&dir).unwrap();
+        let storage_first = load_or_create_storage_key(&dir).unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "data directory"
+        );
+        for name in ["x25519_private.key", "storage.key"] {
+            assert_eq!(
+                fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{name}"
+            );
+        }
+        // A second boot loads the same material back.
+        let (_, public_again) = load_or_create_keypair(&dir).unwrap();
+        assert_eq!(public_again.as_bytes(), public_first.as_bytes());
+        assert_eq!(load_or_create_storage_key(&dir).unwrap(), storage_first);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn storage_encryption_round_trips() {
+        let key = [42u8; 32];
+        let encrypted = encrypt_for_storage(b"push-token-bytes", &key).unwrap();
+        // nonce(12) || ciphertext || tag(16)
+        assert_eq!(encrypted.len(), 12 + 16 + 16);
+        assert_eq!(decrypt_from_storage(&encrypted, &key).unwrap(), b"push-token-bytes");
+    }
+
+    #[test]
+    fn storage_decryption_refuses_the_wrong_key() {
+        let encrypted = encrypt_for_storage(b"secret", &[1u8; 32]).unwrap();
+        assert!(decrypt_from_storage(&encrypted, &[2u8; 32]).is_err());
+        assert!(decrypt_from_storage(&[0u8; 27], &[1u8; 32]).is_err());
+    }
+
+    #[test]
+    fn envelope_rejects_wrong_shapes() {
+        let secret = StaticSecret::from([3u8; 32]);
+        let mut envelope = TokenEnvelope {
+            ephemeral_public_key: crate::util::base64_encode(&[0u8; 31]),
+            nonce: crate::util::base64_encode(&[0u8; 12]),
+            ciphertext: crate::util::base64_encode(&[0u8; 4]),
+            authentication_tag: crate::util::base64_encode(&[0u8; 16]),
+        };
+        assert!(open_token_envelope(&envelope, &secret).is_err(), "31-byte key");
+        envelope.ephemeral_public_key = crate::util::base64_encode(&[0u8; 32]);
+        envelope.nonce = crate::util::base64_encode(&[0u8; 11]);
+        assert!(open_token_envelope(&envelope, &secret).is_err(), "11-byte nonce");
+    }
+
+    /// A freshly sealed envelope (the test client mirrors what the
+    /// Kotlin `PushTokenEnvelope.seal` must do) opens to the token.
+    #[test]
+    fn a_sealed_envelope_round_trips() {
+        let secret = StaticSecret::from(crate::testutil::ENVELOPE_SECRET);
+        let public = PublicKey::from(&secret);
+        let envelope = crate::testutil::seal_envelope(b"fcm-token-fixture", &public);
+        assert_eq!(
+            open_token_envelope(&envelope, &secret).unwrap(),
+            b"fcm-token-fixture"
+        );
+    }
+
+    /// This envelope was sealed by the iOS client's CryptoKit
+    /// implementation against the Apple crate's fixture key — it opens
+    /// here because the scheme (X25519 → HKDF `onym-push-token-v1` →
+    /// AES-256-GCM) is deliberately identical across the two services;
+    /// separation is per-server-key and per-context, not per-salt. The
+    /// Kotlin client must produce envelopes this same code opens.
+    #[test]
+    fn the_cross_platform_envelope_scheme_agrees() {
+        let secret = StaticSecret::from([0x11u8; 32]);
+        let envelope = TokenEnvelope {
+            ephemeral_public_key: crate::util::base64_encode(
+                &hex::decode("4f92241343f3e16583ba4b44b2205922d4149a1122b646f4c6a6321cfd503926")
+                    .unwrap(),
+            ),
+            nonce: crate::util::base64_encode(&hex::decode("fcf4b38dd99af1c85a25f0f7").unwrap()),
+            ciphertext: crate::util::base64_encode(&hex::decode("0c8abae976be").unwrap()),
+            authentication_tag: crate::util::base64_encode(
+                &hex::decode("c22d3b0c0332573a004543e4f4710e49").unwrap(),
+            ),
+        };
+        assert_eq!(
+            open_token_envelope(&envelope, &secret).unwrap(),
+            hex::decode("0a0b0c0deeff").unwrap()
+        );
+        // A different server key must fail authentication, not decrypt
+        // to garbage.
+        assert!(open_token_envelope(&envelope, &StaticSecret::from([0x12u8; 32])).is_err());
+    }
+}

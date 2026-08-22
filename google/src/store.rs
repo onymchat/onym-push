@@ -43,6 +43,16 @@ impl Store {
         Ok(store)
     }
 
+    #[cfg(test)]
+    pub fn in_memory() -> Result<Self, Error> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| Error::Internal(format!("open in-memory store: {e}")))?;
+        conn.pragma_update(None, "foreign_keys", "ON").ok();
+        let store = Self { conn: Mutex::new(conn) };
+        store.migrate()?;
+        Ok(store)
+    }
+
     /// Create the schema, then bring an existing store up to it.
     ///
     /// `CREATE TABLE IF NOT EXISTS` is a no-op against a table that
@@ -469,5 +479,422 @@ impl Store {
             tx.execute("DELETE FROM devices WHERE refreshed_at < ?1", params![refreshed_before])?;
         tx.commit()?;
         Ok(deleted)
+    }
+
+    /// Distinct relays currently watched. The cap itself is enforced
+    /// inside `upsert_registration`'s transaction; this query remains
+    /// for tests asserting the pool's exact content.
+    #[cfg(test)]
+    pub fn distinct_relays(&self) -> Result<BTreeSet<String>, Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT DISTINCT relay_url FROM subscriptions")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut set = BTreeSet::new();
+        for row in rows {
+            set.insert(row?);
+        }
+        Ok(set)
+    }
+
+    /// Test-only seeding: the full upsert with a fresh throwaway
+    /// signature and challenge, an unbounded global cap, and no exempt
+    /// relay — for tests exercising something other than the caps or
+    /// the claims.
+    #[cfg(test)]
+    pub fn seed_registration(
+        &self,
+        device_id: &str,
+        encrypted_token: &[u8],
+        subs: &[(String, String)],
+        now: i64,
+    ) -> Result<(), Error> {
+        let challenge = uuid::Uuid::new_v4().to_string();
+        self.issue_challenge(&challenge, "register", now, i64::MIN)?;
+        self.upsert_registration(
+            device_id,
+            encrypted_token,
+            subs,
+            now,
+            &uuid::Uuid::new_v4().to_string(),
+            i64::MIN,
+            &challenge,
+            "register",
+            i64::MIN,
+            usize::MAX,
+            "",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+        entries.iter().map(|(t, r)| (t.to_string(), r.to_string())).collect()
+    }
+
+    /// A challenge issued now, never expiring within the test.
+    fn challenge(store: &Store, purpose: &str) -> String {
+        let value = uuid::Uuid::new_v4().to_string();
+        store.issue_challenge(&value, purpose, 100, i64::MIN).unwrap();
+        value
+    }
+
+    #[test]
+    fn registration_is_a_replace_all_upsert() {
+        let store = Store::in_memory().unwrap();
+        store
+            .seed_registration("dev1", b"enc1", &pairs(&[("tag-a", "wss://r1"), ("tag-b", "wss://r1")]), 100)
+            .unwrap();
+        // Rotation: a later registration with a different tag set fully
+        // replaces the earlier one — no stale tags survive.
+        store
+            .seed_registration("dev1", b"enc2", &pairs(&[("tag-c", "wss://r2")]), 200)
+            .unwrap();
+
+        let map = store.relays_with_tags().unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["wss://r2"].iter().collect::<Vec<_>>(), ["tag-c"]);
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap().is_empty());
+        let devices = store.devices_for_tag_on_relay("tag-c", "wss://r2").unwrap();
+        assert_eq!(devices, vec![("dev1".to_string(), b"enc2".to_vec())]);
+    }
+
+    #[test]
+    fn empty_subscriptions_keep_the_device_but_watch_nothing() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"enc", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.seed_registration("dev1", b"enc", &[], 200).unwrap();
+        assert!(store.relays_with_tags().unwrap().is_empty());
+        // The device row survives, so a later registration is an
+        // update, not a new device.
+        assert!(store.delete_device("dev1").unwrap());
+    }
+
+    #[test]
+    fn deletion_cascades_and_is_idempotent() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"enc", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.set_last_pushed("dev1", "tag-a", 150).unwrap();
+        assert!(store.delete_device("dev1").unwrap());
+        assert!(!store.delete_device("dev1").unwrap());
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap().is_empty());
+        assert_eq!(store.last_pushed_at("dev1", "tag-a").unwrap(), 0);
+    }
+
+    #[test]
+    fn dropped_tags_lose_their_push_bookkeeping() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"enc", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.set_last_pushed("dev1", "tag-a", 150).unwrap();
+        store.seed_registration("dev1", b"enc", &pairs(&[("tag-b", "wss://r1")]), 200).unwrap();
+        assert_eq!(store.last_pushed_at("dev1", "tag-a").unwrap(), 0);
+    }
+
+    /// The dispatch lookup answers only devices whose subscription
+    /// names BOTH the tag and the relay the event arrived on.
+    #[test]
+    fn device_lookup_is_scoped_to_the_relay() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"e1", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.seed_registration("dev2", b"e2", &pairs(&[("tag-a", "wss://r2")]), 100).unwrap();
+        assert_eq!(
+            store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap(),
+            vec![("dev1".to_string(), b"e1".to_vec())]
+        );
+        assert_eq!(
+            store.devices_for_tag_on_relay("tag-a", "wss://r2").unwrap(),
+            vec![("dev2".to_string(), b"e2".to_vec())]
+        );
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r3").unwrap().is_empty());
+    }
+
+    #[test]
+    fn relays_union_their_tags_across_devices() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"e1", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store
+            .seed_registration("dev2", b"e2", &pairs(&[("tag-b", "wss://r1"), ("tag-b", "wss://r2")]), 100)
+            .unwrap();
+        let map = store.relays_with_tags().unwrap();
+        assert_eq!(map["wss://r1"].len(), 2);
+        assert_eq!(map["wss://r2"].len(), 1);
+        assert_eq!(
+            store.distinct_relays().unwrap().into_iter().collect::<Vec<_>>(),
+            ["wss://r1", "wss://r2"]
+        );
+    }
+
+    #[test]
+    fn stale_devices_are_swept_and_refreshes_protect_them() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("old", b"e1", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.seed_registration("live", b"e2", &pairs(&[("tag-b", "wss://r1")]), 100).unwrap();
+        // A re-registration bumps refreshed_at, which is the liveness
+        // signal the sweep keys on.
+        store.seed_registration("live", b"e2", &pairs(&[("tag-b", "wss://r1")]), 500).unwrap();
+        assert_eq!(store.delete_stale(400).unwrap(), 1);
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap().is_empty());
+        assert_eq!(store.devices_for_tag_on_relay("tag-b", "wss://r1").unwrap().len(), 1);
+    }
+
+    /// The global cap measures the pool an upsert would LEAVE, not the
+    /// union with what the device is giving up: a device rotating all
+    /// its relays near capacity is not charged for the old set.
+    #[test]
+    fn rotation_near_the_global_cap_succeeds() {
+        let store = Store::in_memory().unwrap();
+        // Cap 2, no exempt relay. devA fills the pool with X and Y.
+        let c1 = challenge(&store, "register");
+        store
+            .upsert_registration(
+                "devA",
+                b"e1",
+                &pairs(&[("tag-a", "wss://x"), ("tag-a", "wss://y")]),
+                100,
+                "sig-1",
+                0,
+                &c1,
+                "register",
+                0,
+                2,
+                "",
+            )
+            .unwrap();
+        // Rotating to Z and W stays within the cap: the pool after is
+        // {Z, W}, not {X, Y, Z, W}.
+        let c2 = challenge(&store, "register");
+        store
+            .upsert_registration(
+                "devA",
+                b"e1",
+                &pairs(&[("tag-a", "wss://z"), ("tag-a", "wss://w")]),
+                200,
+                "sig-2",
+                0,
+                &c2,
+                "register",
+                0,
+                2,
+                "",
+            )
+            .unwrap();
+        assert_eq!(
+            store.distinct_relays().unwrap().into_iter().collect::<Vec<_>>(),
+            vec!["wss://w".to_string(), "wss://z".to_string()]
+        );
+    }
+
+    /// An over-cap upsert rolls back COMPLETELY: no device row, no
+    /// partial subscriptions, and — because the session claims live in
+    /// the same transaction — BOTH the signature and the challenge
+    /// stay unclaimed, so the identical retry succeeds once room
+    /// exists.
+    #[test]
+    fn an_over_cap_upsert_leaves_no_partial_rows_and_unclaims_the_session() {
+        let store = Store::in_memory().unwrap();
+        let ca = challenge(&store, "register");
+        store
+            .upsert_registration(
+                "devA",
+                b"e1",
+                &pairs(&[("tag-a", "wss://x")]),
+                100,
+                "sig-a",
+                0,
+                &ca,
+                "register",
+                0,
+                1,
+                "",
+            )
+            .unwrap();
+        let cb = challenge(&store, "register");
+        let refused = store.upsert_registration(
+            "devB",
+            b"e2",
+            &pairs(&[("tag-b", "wss://y"), ("tag-b", "wss://z")]),
+            100,
+            "sig-b",
+            0,
+            &cb,
+            "register",
+            0,
+            1,
+            "",
+        );
+        assert!(matches!(refused, Err(Error::Capacity(_))));
+        // The store is exactly as it was before the refusal.
+        assert_eq!(
+            store.distinct_relays().unwrap().into_iter().collect::<Vec<_>>(),
+            vec!["wss://x".to_string()]
+        );
+        assert!(store.devices_for_tag_on_relay("tag-b", "wss://y").unwrap().is_empty());
+        assert!(!store.delete_device("devB").unwrap(), "no devB row may exist");
+        // The rolled-back challenge is still usable.
+        assert!(store.challenge_is_usable(&cb, "register", 0).unwrap());
+        // devA leaves; the identical retry — same signature, same
+        // challenge — succeeds, proving the rollback un-claimed both.
+        assert!(store.delete_device("devA").unwrap());
+        store
+            .upsert_registration(
+                "devB",
+                b"e2",
+                &pairs(&[("tag-b", "wss://y"), ("tag-b", "wss://z")]),
+                100,
+                "sig-b",
+                0,
+                &cb,
+                "register",
+                0,
+                2,
+                "",
+            )
+            .unwrap();
+    }
+
+    /// The exempt (default) relay never counts against the global cap,
+    /// and a replayed signature is refused by the same transaction.
+    #[test]
+    fn the_exempt_relay_is_free_and_signatures_claim_once() {
+        let store = Store::in_memory().unwrap();
+        let c1 = challenge(&store, "register");
+        store
+            .upsert_registration(
+                "devA",
+                b"e1",
+                &pairs(&[("tag-a", "wss://default")]),
+                100,
+                "sig-a",
+                0,
+                &c1,
+                "register",
+                0,
+                0,
+                "wss://default",
+            )
+            .unwrap();
+        let c2 = challenge(&store, "register");
+        let replay = store.upsert_registration(
+            "devA",
+            b"e1",
+            &pairs(&[("tag-a", "wss://default")]),
+            100,
+            "sig-a",
+            0,
+            &c2,
+            "register",
+            0,
+            0,
+            "wss://default",
+        );
+        assert!(matches!(replay, Err(Error::SignatureInvalid(_))));
+        // The refusal happened at the signature, before the challenge
+        // claim — c2 is still usable.
+        assert!(store.challenge_is_usable(&c2, "register", 0).unwrap());
+    }
+
+    /// A challenge is single-use: a second registration presenting the
+    /// same challenge (fresh signature) is refused, and the refusal
+    /// rolls the second registration back entirely.
+    #[test]
+    fn a_challenge_claims_once() {
+        let store = Store::in_memory().unwrap();
+        let c = challenge(&store, "register");
+        store
+            .upsert_registration(
+                "devA",
+                b"e1",
+                &pairs(&[("tag-a", "wss://x")]),
+                100,
+                "sig-a",
+                0,
+                &c,
+                "register",
+                0,
+                usize::MAX,
+                "",
+            )
+            .unwrap();
+        let reused = store.upsert_registration(
+            "devB",
+            b"e2",
+            &pairs(&[("tag-b", "wss://y")]),
+            100,
+            "sig-b",
+            0,
+            &c,
+            "register",
+            0,
+            usize::MAX,
+            "",
+        );
+        assert!(matches!(reused, Err(Error::SignatureInvalid(_))));
+        assert!(!store.delete_device("devB").unwrap(), "no devB row may exist");
+    }
+
+    /// Expiry and purpose scoping: an expired challenge and a
+    /// wrong-purpose challenge are both unusable and unclaimable.
+    #[test]
+    fn challenges_expire_and_are_purpose_scoped() {
+        let store = Store::in_memory().unwrap();
+        store.issue_challenge("old", "register", 100, i64::MIN).unwrap();
+        store.issue_challenge("fresh", "unregister", 200, i64::MIN).unwrap();
+        // Expired: issued at 100, cutoff 150.
+        assert!(!store.challenge_is_usable("old", "register", 150).unwrap());
+        // Wrong purpose.
+        assert!(!store.challenge_is_usable("fresh", "register", 0).unwrap());
+        assert!(store.challenge_is_usable("fresh", "unregister", 0).unwrap());
+        // The claim inside a transaction obeys the same bounds.
+        let expired = store.upsert_registration(
+            "dev",
+            b"e",
+            &pairs(&[("tag-a", "wss://x")]),
+            200,
+            "sig-x",
+            0,
+            "old",
+            "register",
+            150,
+            usize::MAX,
+            "",
+        );
+        assert!(matches!(expired, Err(Error::SignatureInvalid(_))));
+    }
+
+    /// Issuing sweeps expired rows, so the table stays bounded, and
+    /// the outstanding count sees only unexpired challenges.
+    #[test]
+    fn issuing_sweeps_expired_challenges() {
+        let store = Store::in_memory().unwrap();
+        store.issue_challenge("a", "register", 100, i64::MIN).unwrap();
+        store.issue_challenge("b", "register", 200, 150).unwrap();
+        assert_eq!(store.outstanding_challenges(0).unwrap(), 1);
+        assert!(!store.challenge_is_usable("a", "register", 0).unwrap(), "swept");
+        assert!(store.challenge_is_usable("b", "register", 0).unwrap());
+    }
+
+    /// The unregister transaction: claims and delete are all-or-
+    /// nothing, and a spent session refuses without deleting.
+    #[test]
+    fn claim_session_and_delete_is_atomic() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"e1", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        let c = challenge(&store, "unregister");
+        assert!(store
+            .claim_session_and_delete("dev1", 200, "sig-u", 0, &c, "unregister", 0)
+            .unwrap());
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap().is_empty());
+        // The same session replayed: refused on the signature, even
+        // though the device is already gone.
+        let replay = store.claim_session_and_delete("dev1", 201, "sig-u", 0, &c, "unregister", 0);
+        assert!(matches!(replay, Err(Error::SignatureInvalid(_))));
+        // A fresh session against a missing device succeeds with
+        // existed=false — idempotency lives at the API layer.
+        let c2 = challenge(&store, "unregister");
+        assert!(!store
+            .claim_session_and_delete("dev1", 202, "sig-u2", 0, &c2, "unregister", 0)
+            .unwrap());
     }
 }

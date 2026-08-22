@@ -19,6 +19,8 @@ mod payload;
 mod play_integrity;
 mod ssrf;
 mod store;
+#[cfg(test)]
+mod testutil;
 mod util;
 mod watcher;
 

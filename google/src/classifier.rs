@@ -118,3 +118,144 @@ pub fn classify(decoded: &DecodedVerdict, expected: &Expected) -> Result<(), Cla
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::play_integrity::DecodedVerdict;
+
+    const NOW: i64 = 1_755_864_000_000;
+    const MAX_AGE: i64 = 600_000;
+
+    fn digests() -> Vec<String> {
+        vec!["expected-digest".to_string()]
+    }
+
+    fn conforming_token() -> serde_json::Value {
+        serde_json::json!({
+            "requestDetails": {
+                "requestPackageName": "app.onym.android",
+                "requestHash": "expected-hash",
+                "timestampMillis": (NOW - 5_000).to_string(),
+            },
+            "appIntegrity": {
+                "appRecognitionVerdict": "PLAY_RECOGNIZED",
+                "packageName": "app.onym.android",
+                "certificateSha256Digest": ["expected-digest"],
+            },
+            "deviceIntegrity": {
+                "deviceRecognitionVerdict": ["MEETS_DEVICE_INTEGRITY"],
+            },
+            "accountDetails": {"appLicensingVerdict": "LICENSED"},
+        })
+    }
+
+    fn classify_value(value: serde_json::Value) -> Result<(), ClassifierFailure> {
+        let decoded: DecodedVerdict = serde_json::from_value(value).unwrap();
+        let digests = digests();
+        classify(
+            &decoded,
+            &Expected {
+                package_name: "app.onym.android",
+                cert_sha256_digests: &digests,
+                request_hash: "expected-hash",
+                now_millis: NOW,
+                max_age_millis: MAX_AGE,
+            },
+        )
+    }
+
+    #[test]
+    fn a_conforming_token_passes() {
+        assert_eq!(classify_value(conforming_token()), Ok(()));
+    }
+
+    /// Google's int64-in-JSON string spelling and the numeric spelling
+    /// both deserialize.
+    #[test]
+    fn timestamp_millis_reads_both_spellings() {
+        let mut token = conforming_token();
+        token["requestDetails"]["timestampMillis"] = serde_json::json!(NOW - 5_000);
+        assert_eq!(classify_value(token), Ok(()));
+    }
+
+    // ─── Each prerequisite failed individually ───────────────────────
+
+    #[test]
+    fn a_stale_timestamp_fails() {
+        let mut token = conforming_token();
+        token["requestDetails"]["timestampMillis"] = (NOW - MAX_AGE - 1).to_string().into();
+        assert_eq!(classify_value(token), Err(ClassifierFailure::RequestStale));
+    }
+
+    #[test]
+    fn a_future_timestamp_beyond_skew_fails() {
+        let mut token = conforming_token();
+        token["requestDetails"]["timestampMillis"] = (NOW + 120_000).to_string().into();
+        assert_eq!(classify_value(token), Err(ClassifierFailure::RequestStale));
+    }
+
+    #[test]
+    fn a_missing_timestamp_fails() {
+        let mut token = conforming_token();
+        token["requestDetails"]
+            .as_object_mut()
+            .unwrap()
+            .remove("timestampMillis");
+        assert_eq!(classify_value(token), Err(ClassifierFailure::RequestStale));
+    }
+
+    #[test]
+    fn a_wrong_request_package_fails() {
+        let mut token = conforming_token();
+        token["requestDetails"]["requestPackageName"] = "com.other.app".into();
+        assert_eq!(classify_value(token), Err(ClassifierFailure::PackageMismatch));
+    }
+
+    /// The freshness/binding core: a token minted for some other
+    /// request must not authorize this one, whatever it carries.
+    #[test]
+    fn a_wrong_request_hash_fails() {
+        let mut token = conforming_token();
+        token["requestDetails"]["requestHash"] = "someone-elses-hash".into();
+        assert_eq!(classify_value(token), Err(ClassifierFailure::RequestHashMismatch));
+    }
+
+    #[test]
+    fn an_unrecognized_app_fails() {
+        let mut token = conforming_token();
+        token["appIntegrity"]["appRecognitionVerdict"] = "UNRECOGNIZED_VERSION".into();
+        assert_eq!(classify_value(token), Err(ClassifierFailure::AppNotPlayRecognized));
+    }
+
+    #[test]
+    fn a_mismatched_app_package_fails() {
+        let mut token = conforming_token();
+        token["appIntegrity"]["packageName"] = "com.other.app".into();
+        assert_eq!(classify_value(token), Err(ClassifierFailure::AppNotPlayRecognized));
+    }
+
+    #[test]
+    fn a_wrong_signing_certificate_fails() {
+        let mut token = conforming_token();
+        token["appIntegrity"]["certificateSha256Digest"] = serde_json::json!(["rogue-digest"]);
+        assert_eq!(classify_value(token), Err(ClassifierFailure::CertDigestMismatch));
+    }
+
+    #[test]
+    fn an_unlicensed_account_fails() {
+        let mut token = conforming_token();
+        token["accountDetails"]["appLicensingVerdict"] = "UNLICENSED".into();
+        assert_eq!(classify_value(token), Err(ClassifierFailure::NotLicensed));
+    }
+
+    /// An empty token (Google returned a payload with nothing in it)
+    /// fails on the first prerequisite, never passes by default.
+    #[test]
+    fn an_empty_verdict_fails_closed() {
+        assert_eq!(
+            classify_value(serde_json::json!({})),
+            Err(ClassifierFailure::RequestStale)
+        );
+    }
+}

@@ -102,3 +102,43 @@ impl From<rusqlite::Error> for Error {
         Error::Internal(format!("store: {e}"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The body of an internal error is a fixed string: store paths,
+    /// crypto failures, and upstream detail stay in the log.
+    #[tokio::test]
+    async fn internal_detail_never_reaches_the_body() {
+        let response = Error::Internal("store: /var/data/push.sqlite: disk I/O".into())
+            .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"], "internal_error");
+        assert_eq!(value["message"], "internal error");
+    }
+
+    /// Refusals the caller can act on keep their detail.
+    #[tokio::test]
+    async fn actionable_refusals_keep_their_detail() {
+        let response = Error::Capacity("at most 16 tags per device".into()).into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["message"], "capacity: at most 16 tags per device");
+    }
+
+    /// The throttle answers 429 with the wire's `capacity` code — the
+    /// status carries the retry-shortly hint, the code stays within
+    /// the five the clients decode.
+    #[tokio::test]
+    async fn a_throttle_is_a_429_capacity() {
+        let response = Error::RateLimited("challenge issuance is throttled".into())
+            .into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"], "capacity");
+    }
+}
