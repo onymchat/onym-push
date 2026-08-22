@@ -100,6 +100,10 @@ async fn register(
             state.config.max_tags_per_device
         )));
     }
+    // Two views of the subscription list: the wire order feeds the
+    // signature digest (the client signed exactly what it sent), the
+    // normalized set is what gets stored and watched.
+    let mut wire_pairs: Vec<(String, String)> = Vec::new();
     let mut pairs: Vec<(String, String)> = Vec::new();
     for entry in &request.subscriptions {
         validate_tag(&entry.tag)?;
@@ -113,6 +117,7 @@ async fn register(
             )));
         }
         for relay in &entry.relays {
+            wire_pairs.push((entry.tag.clone(), relay.clone()));
             let normalized = ssrf::normalize_relay_url(relay).map_err(Error::RelayInvalid)?;
             pairs.push((entry.tag.clone(), normalized));
         }
@@ -122,7 +127,7 @@ async fn register(
 
     let apns_token = open_envelope(&state, &request.token_envelope)?;
     let device_token = decode_optional_token(request.device_token.as_deref())?;
-    let digest = payload::subscriptions_digest(&pairs);
+    let digest = payload::subscriptions_digest(&wire_pairs);
     let signed = payload::register(
         device_token.as_deref(),
         &request.user_key,

@@ -46,16 +46,15 @@ fn bytes(
     out
 }
 
-/// SHA-256 over the canonical subscription list: each `(tag, relay)`
-/// pair, sorted lexicographically by tag then relay, encoded as
-/// `len32(tag) || tag || len32(relay) || relay`. Sorting makes the
-/// digest independent of transmission order; length prefixes make it
-/// injective.
+/// SHA-256 over the subscription list **exactly as transmitted**: each
+/// `(tag, relay)` pair in wire order, encoded as `len32(tag) || tag ||
+/// len32(relay) || relay`. No sorting and no normalization on either
+/// side — the signature covers the request's literal content, so the
+/// server's URL normalization can never diverge from what the client
+/// signed. Length prefixes make the encoding injective.
 pub fn subscriptions_digest(pairs: &[(String, String)]) -> [u8; 32] {
-    let mut sorted: Vec<&(String, String)> = pairs.iter().collect();
-    sorted.sort();
     let mut bytes = Vec::new();
-    for (tag, relay) in sorted {
+    for (tag, relay) in pairs {
         append(&mut bytes, tag.as_bytes());
         append(&mut bytes, relay.as_bytes());
     }
