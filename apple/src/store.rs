@@ -272,19 +272,24 @@ impl Store {
         Ok(set)
     }
 
-    /// Devices subscribed to a tag on any relay: `(device_id,
-    /// encrypted_token)`. The dispatcher pushes per device, not per
-    /// relay — an event seen on two relays is one notification.
-    // Consumed by the dispatch stage of the stack.
-    #[allow(dead_code)]
-    pub fn devices_for_tag(&self, tag: &str) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    /// Devices subscribed to a tag ON THIS RELAY: `(device_id,
+    /// encrypted_token)`. Dispatch is scoped to the (tag, relay) the
+    /// event actually arrived on — a relay may only wake devices that
+    /// asked it to be watched, never devices subscribed to the same
+    /// tag elsewhere. The dispatcher's (device, tag) collapse is what
+    /// keeps a cross-relay mirrored event to one notification.
+    pub fn devices_for_tag_on_relay(
+        &self,
+        tag: &str,
+        relay_url: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, Error> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT DISTINCT d.device_id, d.encrypted_token
              FROM subscriptions s JOIN devices d ON d.device_id = s.device_id
-             WHERE s.tag = ?1",
+             WHERE s.tag = ?1 AND s.relay_url = ?2",
         )?;
-        let rows = stmt.query_map(params![tag], |row| {
+        let rows = stmt.query_map(params![tag, relay_url], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
         })?;
         let mut out = Vec::new();

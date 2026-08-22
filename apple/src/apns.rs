@@ -18,6 +18,9 @@ pub enum PushResult {
     /// Apple says the token is no longer valid; the registration must
     /// be deleted.
     Gone,
+    /// A transient refusal (throttling, service unavailable): worth
+    /// one short-delay retry, never a tight loop.
+    Retry(String),
     Error(String),
 }
 
@@ -117,6 +120,10 @@ impl ApnsClient {
         match response.status().as_u16() {
             200 => PushResult::Success,
             410 => PushResult::Gone,
+            status @ (429 | 503) => {
+                let body = response.text().await.unwrap_or_default();
+                PushResult::Retry(format!("APNs {status}: {body}"))
+            }
             status => {
                 let body = response.text().await.unwrap_or_default();
                 PushResult::Error(format!("APNs {status}: {body}"))

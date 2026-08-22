@@ -141,7 +141,7 @@ async fn main() {
 
     // Watcher → dispatcher pipe: relay tasks emit matched tags, the
     // dispatcher turns them into jittered, collapsed pushes.
-    let (dispatch_tx, dispatch_rx) = tokio::sync::mpsc::channel::<String>(1024);
+    let (dispatch_tx, dispatch_rx) = tokio::sync::mpsc::channel::<(String, String)>(1024);
     tokio::spawn(dispatch::Dispatcher::new(Arc::clone(&state), apns_client).run(dispatch_rx));
     tokio::spawn(watcher::run_pool(Arc::clone(&state), dispatch_tx));
 
