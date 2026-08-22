@@ -1,0 +1,340 @@
+//! The jitter/collapse dispatcher: the stage between "a relay saw an
+//! event for this tag" and "Google was asked to wake a device".
+//!
+//! Two properties are enforced here, and they are the privacy design,
+//! not an optimization:
+//!
+//! - **Collapse**: at most one pending push per (device, tag), with a
+//!   floor of `PUSH_MIN_INTERVAL_SECS` between sends. The operator and
+//!   Google never get per-message resolution on a conversation.
+//! - **Jitter**: each push fires after an independent uniform random
+//!   delay up to `PUSH_JITTER_MAX_SECS`. Two members of one group are
+//!   woken up to twice that apart, which is what blurs co-membership
+//!   inference from fan-out timing.
+//!
+//! Dispatch is scoped to the (tag, relay) an event arrived on: a relay
+//! may only wake devices that registered it for the tag, never devices
+//! subscribed to the same tag on other relays. The collapse key stays
+//! (device, tag), so an event mirrored across a device's relays is
+//! still a single push.
+//!
+//! Structure of the loop: three `select!` arms that never block each
+//! other. Matched events drain continuously; an expired queue entry
+//! spawns its send into a `JoinSet` gated by a semaphore whose permit
+//! is acquired INSIDE the spawned task; completions come back through
+//! `join_next` and do all Store bookkeeping on the main task. A
+//! (device, tag) key stays in `pending` from enqueue until its send
+//! COMPLETES — releasing it at expiry would let an event arriving
+//! during the up-to-15s send window fire a second push inside the
+//! min-interval floor.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hkdf::Hkdf;
+use rand::Rng;
+use sha2::Sha256;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio_util::time::DelayQueue;
+
+use crate::api::AppState;
+use crate::crypto;
+use crate::fcm::{FcmClient, PushResult};
+
+/// FCM sends in flight at once. One slow request must not serialize
+/// the whole dispatcher behind its timeout.
+const MAX_IN_FLIGHT: usize = 16;
+
+/// A queued wake: which device, for which tag, seen on which relay,
+/// and whether this is already the one permitted retry.
+struct PendingPush {
+    device_id: String,
+    tag: String,
+    relay_url: String,
+    is_retry: bool,
+}
+
+/// The one effect the dispatcher has on the world, as a seam: the
+/// production sink is the FCM client, tests record instead of sending.
+/// `fcm_token` is the registration token STRING — FCM addresses
+/// devices by the token string itself, unlike APNs' hex-encoded bytes,
+/// so the stored token bytes are decoded back to UTF-8 at fire time.
+pub trait WakeSink: Send + Sync + 'static {
+    fn send_wake(
+        &self,
+        fcm_token: &str,
+        collapse_id: &str,
+    ) -> impl std::future::Future<Output = PushResult> + Send;
+}
+
+impl WakeSink for FcmClient {
+    async fn send_wake(&self, fcm_token: &str, collapse_id: &str) -> PushResult {
+        FcmClient::send_wake(self, fcm_token, collapse_id).await
+    }
+}
+
+/// What a completed send task reports back to the main loop, which
+/// owns all Store bookkeeping.
+struct Completed {
+    push: PendingPush,
+    result: PushResult,
+}
+
+pub struct Dispatcher<S: WakeSink> {
+    state: Arc<AppState>,
+    fcm: Option<Arc<S>>,
+    /// The storage key, HKDF-extracted once at construction; collapse
+    /// ids are per-(device, tag) expansions of it. The raw AEAD key is
+    /// never reused directly across primitives.
+    collapse_kdf: Hkdf<Sha256>,
+}
+
+impl<S: WakeSink> Dispatcher<S> {
+    pub fn new(state: Arc<AppState>, fcm: Option<S>) -> Self {
+        let collapse_kdf = Hkdf::<Sha256>::new(Some(b"onym-push"), &state.storage_key);
+        Self { state, fcm: fcm.map(Arc::new), collapse_kdf }
+    }
+
+    /// Consume matched (tag, relay) pairs from the watcher and turn
+    /// them into delayed, collapsed pushes. Runs for the life of the
+    /// process.
+    pub async fn run(self, mut matched: tokio::sync::mpsc::Receiver<(String, String)>) {
+        let this = Arc::new(self);
+        let mut queue: DelayQueue<PendingPush> = DelayQueue::new();
+        let mut pending: HashSet<(String, String)> = HashSet::new();
+        let mut in_flight: JoinSet<Completed> = JoinSet::new();
+        // Maps a spawned task back to its pending key, so even a task
+        // that panics (JoinError carries no payload) cannot leak its
+        // key into `pending` and permanently mute the (device, tag).
+        let mut task_keys: HashMap<tokio::task::Id, (String, String)> = HashMap::new();
+        let semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+
+        loop {
+            tokio::select! {
+                item = matched.recv() => {
+                    let Some((tag, relay_url)) = item else { return };
+                    this.enqueue(&tag, &relay_url, &mut queue, &mut pending);
+                }
+                Some(expired) = futures_util::StreamExt::next(&mut queue),
+                    if !pending.is_empty() =>
+                {
+                    // The key stays in `pending` until the send task
+                    // completes (see the module doc); only a push with
+                    // nothing to send releases it here.
+                    let push = expired.into_inner();
+                    match this.prepare(&push) {
+                        None => {
+                            pending.remove(&(push.device_id.clone(), push.tag.clone()));
+                        }
+                        Some((fcm, token, collapse_id)) => {
+                            let key = (push.device_id.clone(), push.tag.clone());
+                            let semaphore = Arc::clone(&semaphore);
+                            let handle = in_flight.spawn(async move {
+                                // The permit is acquired inside the
+                                // task: at the concurrency cap the
+                                // TASK waits, never this loop.
+                                let _permit = semaphore
+                                    .acquire_owned()
+                                    .await
+                                    .expect("dispatcher semaphore is never closed");
+                                let result = fcm.send_wake(&token, &collapse_id).await;
+                                Completed { push, result }
+                            });
+                            task_keys.insert(handle.id(), key);
+                        }
+                    }
+                }
+                Some(done) = in_flight.join_next_with_id(), if !in_flight.is_empty() => {
+                    match done {
+                        Ok((id, completed)) => {
+                            if let Some(key) = task_keys.remove(&id) {
+                                pending.remove(&key);
+                            }
+                            this.settle(completed, &mut queue, &mut pending);
+                        }
+                        Err(e) => {
+                            if let Some(key) = task_keys.remove(&e.id()) {
+                                pending.remove(&key);
+                            }
+                            tracing::warn!(error = %e, "push send task failed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Store bookkeeping for a completed send, on the main task. A
+    /// transient refusal earns one retry, routed through the SAME
+    /// floor-and-jitter scheduling as a fresh event — a flat retry
+    /// delay would re-synchronize devices onto one tick and undo the
+    /// jitter.
+    fn settle(
+        &self,
+        completed: Completed,
+        queue: &mut DelayQueue<PendingPush>,
+        pending: &mut HashSet<(String, String)>,
+    ) {
+        let push = completed.push;
+        match completed.result {
+            PushResult::Success => {
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                if let Err(e) = self.state.store.set_last_pushed(&push.device_id, &push.tag, now)
+                {
+                    tracing::warn!(error = %e, "push bookkeeping failed");
+                }
+            }
+            PushResult::Gone => {
+                // The token is dead at Google; the registration is dead
+                // weight here. Delete and let the pool shrink.
+                match self.state.store.delete_device(&push.device_id) {
+                    Ok(true) => self.state.registrations_changed.notify_waiters(),
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(error = %e, "gone-device delete failed"),
+                }
+            }
+            PushResult::Retry(e) if !push.is_retry => {
+                tracing::warn!(error = %e, "push deferred for one retry");
+                self.enqueue_device(
+                    push.device_id,
+                    push.tag,
+                    push.relay_url,
+                    true,
+                    queue,
+                    pending,
+                );
+            }
+            PushResult::Retry(e) => {
+                tracing::warn!(error = %e, "push failed on its retry");
+            }
+            PushResult::Error(e) => {
+                tracing::warn!(error = %e, "push failed");
+            }
+        }
+    }
+
+    fn enqueue(
+        &self,
+        tag: &str,
+        relay_url: &str,
+        queue: &mut DelayQueue<PendingPush>,
+        pending: &mut HashSet<(String, String)>,
+    ) {
+        let devices = match self.state.store.devices_for_tag_on_relay(tag, relay_url) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(error = %e, "device lookup failed");
+                return;
+            }
+        };
+        for (device_id, _) in devices {
+            self.enqueue_device(
+                device_id,
+                tag.to_string(),
+                relay_url.to_string(),
+                false,
+                queue,
+                pending,
+            );
+        }
+    }
+
+    /// Schedule one (device, tag) wake: min-interval floor from the
+    /// store, plus a fresh uniform jitter. The single scheduling path
+    /// for fresh events and retries alike.
+    fn enqueue_device(
+        &self,
+        device_id: String,
+        tag: String,
+        relay_url: String,
+        is_retry: bool,
+        queue: &mut DelayQueue<PendingPush>,
+        pending: &mut HashSet<(String, String)>,
+    ) {
+        let key = (device_id.clone(), tag.clone());
+        // Already queued or in flight: that push covers this event too.
+        if pending.contains(&key) {
+            return;
+        }
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let mut last = self.state.store.last_pushed_at(&device_id, &tag).unwrap_or(0);
+        if is_retry {
+            // A failed attempt sets no last_pushed_at, but the retry
+            // must still respect the floor measured from the attempt —
+            // a refusal must not buy a device a faster second knock.
+            last = last.max(now);
+        }
+        let floor = (last + self.state.config.min_interval_secs as i64 - now).max(0) as u64;
+        let jitter = rand::thread_rng().gen_range(0..=self.state.config.jitter_max_secs);
+        pending.insert(key);
+        queue.insert(
+            PendingPush { device_id, tag, relay_url, is_retry },
+            Duration::from_secs(floor + jitter),
+        );
+    }
+
+    /// Everything a send needs, gathered on the main task so the
+    /// spawned task touches no Store. Re-reads the registration at
+    /// fire time, through the same (tag, relay)-scoped query that
+    /// enqueued it: an unregister during the delay means no push, not
+    /// a push to a deleted registration. `None` means nothing to send.
+    fn prepare(&self, push: &PendingPush) -> Option<(Arc<S>, String, String)> {
+        let fcm = self.fcm.as_ref()?;
+        let devices = match self
+            .state
+            .store
+            .devices_for_tag_on_relay(&push.tag, &push.relay_url)
+        {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(error = %e, "device lookup failed");
+                return None;
+            }
+        };
+        let (_, encrypted_token) =
+            devices.into_iter().find(|(id, _)| *id == push.device_id)?;
+        let token = match crypto::decrypt_from_storage(&encrypted_token, &self.state.storage_key)
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = %e, "stored token undecryptable");
+                return None;
+            }
+        };
+        // FCM addresses devices by the token STRING; the registration
+        // path already refused non-UTF-8 token bytes, so a failure
+        // here means a corrupted row, not a client mistake.
+        let token = match String::from_utf8(token) {
+            Ok(t) => t,
+            Err(_) => {
+                tracing::warn!("stored token is not UTF-8");
+                return None;
+            }
+        };
+        Some((
+            Arc::clone(fcm),
+            token,
+            self.collapse_id(&push.device_id, &push.tag),
+        ))
+    }
+
+    /// Stable per-(device, tag), opaque to Google. HKDF-Expand as a
+    /// PRF: the storage key was extracted once (salt "onym-push") at
+    /// construction, and each (device, tag) gets its own expansion
+    /// under a domain-separating info — the raw AEAD key never doubles
+    /// as a MAC key. device_id (64 hex chars) and tag (16 hex chars)
+    /// are fixed-length, so the concatenation is injective.
+    fn collapse_id(&self, device_id: &str, tag: &str) -> String {
+        let mut info = Vec::with_capacity(11 + device_id.len() + tag.len());
+        info.extend_from_slice(b"collapse-id");
+        info.extend_from_slice(device_id.as_bytes());
+        info.extend_from_slice(tag.as_bytes());
+        let mut out = [0u8; 32];
+        self.collapse_kdf
+            .expand(&info, &mut out)
+            .expect("32 bytes is a valid HKDF-SHA256 output length");
+        hex::encode(out)[..16].to_string()
+    }
+}

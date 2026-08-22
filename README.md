@@ -4,7 +4,7 @@ Privacy-first push notification backends for Onym clients. One folder per
 platform, mirroring `onym-moderation`:
 
 - `apple/` — APNs backend for onym-ios (Rust, axum). Live.
-- `google/` — FCM backend for onym-android. Not yet implemented.
+- `google/` — FCM backend for onym-android (Rust, axum). Live.
 
 ## Design: relay watcher, not topics
 

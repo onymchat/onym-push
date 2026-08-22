@@ -1,0 +1,48 @@
+[package]
+name = "onym-push-google"
+version = "0.1.0"
+edition = "2021"
+description = "Privacy-first push notification backend for onym-android: relay watcher, content-free FCM pushes"
+license = "MIT"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tower-http = { version = "0.5", features = ["limit"] }
+base64 = "0.22"
+hex = "0.4"
+# rustls-tls keeps us off OpenSSL — the runtime image is debian:bookworm-slim
+# without libssl, exactly as onym-relayer and onym-moderation do it.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
+# RS256 JWTs for the Google OAuth2 assertion the FCM and Play Integrity
+# clients exchange for bearer tokens, signed with the service-account key.
+jsonwebtoken = "9"
+# Ed25519 for the registration session signature.
+ed25519-dalek = "2"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+# `bundled` compiles SQLite in, so the runtime image needs no libsqlite3.
+rusqlite = { version = "0.31", features = ["bundled"] }
+# Push tokens are encrypted in transit (X25519 envelope to this service's
+# static key) and at rest (AES-256-GCM under a local storage key).
+aes-gcm = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+hkdf = "0.12"
+rand = "0.8"
+url = "2"
+# The relay watcher (one outbound WebSocket per registered relay) and
+# the register path's concurrent DNS pre-checks.
+tokio-tungstenite = { version = "0.23", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+# DelayQueue for the jitter/collapse dispatcher.
+tokio-util = { version = "0.7", features = ["time"] }
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tower = { version = "0.4", features = ["util"] }
+tokio = { version = "1", features = ["full", "test-util"] }

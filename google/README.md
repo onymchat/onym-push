@@ -1,7 +1,103 @@
 # onym-push google
 
-FCM backend for onym-android. Not yet implemented.
+FCM backend for onym-android. See the repo root README for the design;
+this file covers what is specific to running the service. It is the
+Android sibling of `apple/` — same relay watcher, same content-free
+wakes, same registration shape — with FCM in place of APNs and Play
+Integrity (challenge + `requestHash`) in place of DeviceCheck.
 
-The design is the `apple/` service's — same relay watcher, same content-free
-payloads, same registration shape — with FCM in place of APNs and Play
-Integrity in place of DeviceCheck.
+## What it holds, and what it refuses to hold
+
+One table maps `device_id` (a hash of the FCM registration token) to
+the token encrypted at rest, plus the inbox tags and relay URLs the
+device asked to watch. The user key that signs a registration is
+verified and discarded. No IPs, no identities, no message content —
+and tags appear in logs only at debug level.
+
+## Endpoints
+
+- `GET /healthz`
+- `GET /v1/registration-key` — the X25519 key clients encrypt their
+  FCM token to (`x25519-aes-256-gcm-v1`, HKDF salt
+  `onym-push-token-v1` — the same salt as the Apple service on
+  purpose: identical purpose, and separation is per-server-key and
+  per-context).
+- `POST /v1/challenge` — body `{"purpose":"register"|"unregister"}`,
+  answers `{"challenge","expiresAt"}`: base64 of 32 random bytes,
+  single-use, valid `PUSH_CHALLENGE_TTL_SECS`. Unauthenticated by
+  design (a challenge authorizes nothing by itself) and throttled: a
+  fixed-window rate limit and an outstanding-rows ceiling both answer
+  429 with the `capacity` error code — retry shortly.
+- `POST /v1/register` — replace-all upsert of a device's subscription
+  set. Authenticated by a single-use Ed25519 session signature over a
+  challenge-bearing payload (context `onym-push-android-register-v1`;
+  the Kotlin client pins the fixtures in `fixtures/`), plus a fresh
+  Play Integrity token when configured. The integrity token binds to
+  the same payload through `requestHash` — Google echoes the hash the
+  app passed to `setRequestHash`, and this service recomputes it from
+  the transmitted fields. With Play Integrity configured, a request
+  without an `integrityToken` is refused unless the operator sets
+  `PUSH_ALLOW_NO_INTEGRITY=true`. The signature AND the challenge are
+  claimed single-use only inside the final store transaction, after
+  every other check passes, so a transient refusal (capacity, relay
+  resolution) leaves the request resubmittable as-is.
+- `POST /v1/unregister` — idempotent delete, same session shape
+  (context `onym-push-android-unregister-v1`, challenge purpose
+  `unregister`), no Play Integrity required: proving control of the
+  token is enough authority to delete, and deletion is the harmless
+  direction.
+
+Errors are `{"error","message"}` with codes `bad_request`,
+`signature_invalid`, `relay_invalid`, `capacity`, `internal_error`.
+Bodies are camelCase, binary fields base64, timestamps RFC 3339 UTC at
+second precision. Request bodies are capped at 64 KiB.
+
+Registered relay URLs are an SSRF surface (the watcher opens outbound
+WebSockets to them): `wss` only, FQDN hosts on port 443, and every
+resolved address must be globally routable — re-checked at every
+connect, not just at registration.
+
+## The Play Integrity classifier
+
+Four prerequisites, all required: fresh `timestampMillis` (within
+`PUSH_PLAY_TOKEN_MAX_AGE_SECS`) with the expected `requestPackageName`
+and a `requestHash` matching the recomputed payload hash;
+`PLAY_RECOGNIZED` with the expected package; a signing-certificate
+digest in `PUSH_PLAY_CERT_SHA256_DIGESTS`; `LICENSED`. Deliberately
+absent: everything deviceRecall (this service reads no device marks
+and writes none) and `MEETS_DEVICE_INTEGRITY` (a push wake is not a
+moderation gate). A token Google rejects (4xx from
+`decodeIntegrityToken`) is refused as `signature_invalid`, never
+treated as valid.
+
+## The FCM wake
+
+Data-only and content-free: `{"data":{"wake":"1"}}` with
+`priority: high`, `ttl: 600s`, and a per-(device, tag) HKDF-derived
+`collapse_key`. The client renders locally from its own relay
+subscription; nothing else is handed to Google. A 404 or an
+`UNREGISTERED`/`NOT_FOUND` error body deletes the registration; 429
+and 5xx earn one jittered retry; 401/403 discard the cached OAuth
+bearer before the retry.
+
+## Configuration
+
+Run with no environment for the full usage text, or see
+`Config::usage()` in `src/config.rs`. Everything is `PUSH_*`. ONE
+Google service-account key (`PUSH_GOOGLE_SA_KEY_PATH` or `_JSON`)
+serves both clients — FCM mints `firebase.messaging`-scoped bearers
+from it and Play Integrity mints `playintegrity`-scoped ones — the way
+one Apple .p8 can carry both the APNs and DeviceCheck capabilities.
+Degraded modes are deliberate and lean toward silence: no FCM
+credentials means register-only (no push is ever sent); no Play
+credentials means registrations are accepted on the session signature
+alone. A configured `PUSH_GOOGLE_SA_KEY_PATH` that does not exist
+warns and falls through to the inline JSON rather than crash-looping a
+deployment that intended to run keyless.
+
+## Schema discipline
+
+`Store::migrate` creates tables with `CREATE TABLE IF NOT EXISTS` —
+a no-op against an existing store. A column added to a definition
+there must also be added additively (`ALTER TABLE ... ADD COLUMN`), or
+it never reaches a deployment created by an earlier build.

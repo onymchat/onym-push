@@ -1,0 +1,161 @@
+//! FCM HTTP v1 client, ported from the stellar-mls pn-relay and
+//! restyled to the Apple crate's shape. One deliberate difference from
+//! pn-relay: the message here is fixed, data-only, and content-free —
+//! `{"wake":"1"}`, nothing else — because the client's own relay
+//! subscription replays everything on open, so the push has nothing to
+//! carry except "look". Every additional key is metadata handed to
+//! Google.
+
+use serde_json::{json, Value};
+
+use crate::config::Config;
+use crate::google_auth::{GoogleAuth, SCOPE_FCM};
+
+/// Result of a push dispatch attempt.
+pub enum PushResult {
+    Success,
+    /// Google says the token is no longer registered; the registration
+    /// must be deleted.
+    Gone,
+    /// A transient refusal (throttling, service unavailable, a bearer
+    /// Google no longer honors): worth one short-delay retry, never a
+    /// tight loop.
+    Retry(String),
+    Error(String),
+}
+
+pub struct FcmClient {
+    client: reqwest::Client,
+    /// OAuth2 bearer scoped to `firebase.messaging`, minted from the
+    /// shared service-account key and cached inside.
+    auth: GoogleAuth,
+    endpoint: String,
+}
+
+impl FcmClient {
+    /// `Ok(None)` when FCM is not configured — the caller degrades to
+    /// registering without delivering.
+    pub fn new(config: &Config) -> Result<Option<Self>, String> {
+        if !config.fcm_configured() {
+            return Ok(None);
+        }
+        let auth = GoogleAuth::new(config.google_sa_key.clone().unwrap(), SCOPE_FCM)?;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("http client: {e}"))?;
+        Ok(Some(Self {
+            client,
+            auth,
+            endpoint: format!(
+                "https://fcm.googleapis.com/v1/projects/{}/messages:send",
+                config.fcm_project_id.as_deref().unwrap()
+            ),
+        }))
+    }
+
+    /// Send the fixed content-free wake. `fcm_token` is the FCM
+    /// registration token string; `collapse_id` becomes the Android
+    /// `collapse_key`, coalescing undelivered wakes for one (device,
+    /// tag) on Google's side.
+    pub async fn send_wake(&self, fcm_token: &str, collapse_id: &str) -> PushResult {
+        let bearer = match self.auth.access_token().await {
+            Ok(t) => t,
+            Err(e) => return PushResult::Error(e.to_string()),
+        };
+        // Data-only and content-free: no notification block (the client
+        // renders locally), and a short TTL bounds the wake in time —
+        // an undelivered push surfacing hours later, long after the
+        // jitter window it was scheduled into, would contradict the
+        // timing story the jitter and collapse exist to tell.
+        let payload = json!({
+            "message": {
+                "token": fcm_token,
+                "android": {
+                    "priority": "high",
+                    "ttl": "600s",
+                    "collapse_key": collapse_id,
+                },
+                "data": { "wake": "1" }
+            }
+        });
+        let response = self
+            .client
+            .post(&self.endpoint)
+            .bearer_auth(bearer)
+            .json(&payload)
+            .send()
+            .await;
+        let response = match response {
+            Ok(r) => r,
+            Err(e) => return PushResult::Error(format!("FCM unreachable: {e}")),
+        };
+        let status = response.status().as_u16();
+        if status == 200 {
+            return PushResult::Success;
+        }
+        let body = response.text().await.unwrap_or_default();
+        if status_invalidates_bearer(status) {
+            // 401/403: without this, the bad cached bearer would be
+            // re-served for up to an hour of total delivery failure.
+            // Discarding it makes the retry mint a fresh one — the
+            // Apple crate's 403 lesson.
+            self.auth.invalidate().await;
+        }
+        classify_response(status, &body)
+    }
+}
+
+/// Whether an FCM status means the cached OAuth bearer is bad and must
+/// be discarded before the retry. A free function so the mapping is
+/// testable without a network.
+pub fn status_invalidates_bearer(status: u16) -> bool {
+    status == 401 || status == 403
+}
+
+/// Map a non-200 FCM answer to a dispatch result. Pure, so the whole
+/// mapping is testable without a network. `Gone` is answered for 404,
+/// for an error body whose details carry the FCM `errorCode`
+/// `UNREGISTERED`, or whose status is `NOT_FOUND` — with a raw
+/// substring fallback for bodies that fail to parse as the documented
+/// shape.
+pub fn classify_response(status: u16, body: &str) -> PushResult {
+    if status == 200 {
+        return PushResult::Success;
+    }
+    if status == 404 || body_names_unregistered(body) {
+        return PushResult::Gone;
+    }
+    if status_invalidates_bearer(status) {
+        return PushResult::Retry(format!(
+            "FCM {status} (bearer rejected; cache discarded): {body}"
+        ));
+    }
+    if status == 429 || (500..=599).contains(&status) {
+        return PushResult::Retry(format!("FCM {status}: {body}"));
+    }
+    PushResult::Error(format!("FCM {status}: {body}"))
+}
+
+/// Whether an FCM error body says the token is dead. Parses the
+/// documented `{"error":{"status":..,"details":[{"errorCode":..}]}}`
+/// shape first; falls back to a substring check so a drifted or
+/// truncated body still deletes a dead registration rather than
+/// retrying it forever.
+fn body_names_unregistered(body: &str) -> bool {
+    if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+        if let Some(error) = parsed.get("error") {
+            if error.get("status").and_then(Value::as_str) == Some("NOT_FOUND") {
+                return true;
+            }
+            if let Some(details) = error.get("details").and_then(Value::as_array) {
+                if details.iter().any(|d| {
+                    d.get("errorCode").and_then(Value::as_str) == Some("UNREGISTERED")
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    body.contains("UNREGISTERED") || body.contains("NOT_FOUND")
+}
