@@ -249,6 +249,28 @@ mod tests {
         assert_eq!(classify_value(token), Err(ClassifierFailure::NotLicensed));
     }
 
+    #[test]
+    fn a_device_without_integrity_fails() {
+        let mut token = conforming_token();
+        token["deviceIntegrity"]["deviceRecognitionVerdict"] = serde_json::json!([]);
+        assert_eq!(classify_value(token), Err(ClassifierFailure::DeviceIntegrityNotMet));
+        // An absent deviceIntegrity block fails the same way — serde
+        // defaults must not turn a missing verdict into a pass.
+        let mut token = conforming_token();
+        token.as_object_mut().unwrap().remove("deviceIntegrity");
+        assert_eq!(classify_value(token), Err(ClassifierFailure::DeviceIntegrityNotMet));
+    }
+
+    /// Stronger labels accompany MEETS_DEVICE_INTEGRITY; their presence
+    /// alongside it still passes.
+    #[test]
+    fn stronger_device_labels_still_pass() {
+        let mut token = conforming_token();
+        token["deviceIntegrity"]["deviceRecognitionVerdict"] =
+            serde_json::json!(["MEETS_STRONG_INTEGRITY", "MEETS_DEVICE_INTEGRITY"]);
+        assert_eq!(classify_value(token), Ok(()));
+    }
+
     /// An empty token (Google returned a payload with nothing in it)
     /// fails on the first prerequisite, never passes by default.
     #[test]
