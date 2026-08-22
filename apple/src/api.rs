@@ -94,19 +94,16 @@ async fn register(
     Json(request): Json<RegisterRequest>,
 ) -> Result<Json<RegisterResponse>, Error> {
     // Cheap syntactic validation first, before any crypto or network.
-    if request.subscriptions.len() > state.config.max_tags_per_device {
-        return Err(Error::Capacity(format!(
-            "at most {} tags per device",
-            state.config.max_tags_per_device
-        )));
-    }
-    // Two views of the subscription list: the wire order feeds the
-    // signature digest (the client signed exactly what it sent), the
-    // normalized set is what gets stored and watched.
-    let mut wire_pairs: Vec<(String, String)> = Vec::new();
+    // Two views of the subscription list: the wire shape feeds the
+    // signature digest (the client signed exactly what it sent — no
+    // sorting, no dedup, no normalization), the normalized set is what
+    // gets stored and watched.
+    let mut wire_entries: Vec<(String, Vec<String>)> = Vec::new();
     let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut distinct_tags = std::collections::BTreeSet::new();
     for entry in &request.subscriptions {
         validate_tag(&entry.tag)?;
+        distinct_tags.insert(entry.tag.as_str());
         if entry.relays.is_empty() {
             return Err(Error::BadRequest(format!("tag {} names no relays", entry.tag)));
         }
@@ -116,18 +113,26 @@ async fn register(
                 state.config.max_relays_per_tag
             )));
         }
+        wire_entries.push((entry.tag.clone(), entry.relays.clone()));
         for relay in &entry.relays {
-            wire_pairs.push((entry.tag.clone(), relay.clone()));
             let normalized = ssrf::normalize_relay_url(relay).map_err(Error::RelayInvalid)?;
             pairs.push((entry.tag.clone(), normalized));
         }
+    }
+    // The cap counts what the device would actually watch: distinct
+    // tags, not raw entries, so a duplicated tag counts once.
+    if distinct_tags.len() > state.config.max_tags_per_device {
+        return Err(Error::Capacity(format!(
+            "at most {} tags per device",
+            state.config.max_tags_per_device
+        )));
     }
     pairs.sort();
     pairs.dedup();
 
     let apns_token = open_envelope(&state, &request.token_envelope)?;
     let device_token = decode_optional_token(request.device_token.as_deref())?;
-    let digest = payload::subscriptions_digest(&wire_pairs);
+    let digest = payload::subscriptions_digest(&wire_entries);
     let signed = payload::register(
         device_token.as_deref(),
         &request.user_key,
@@ -136,7 +141,12 @@ async fn register(
         &digest,
     );
     verify_user_signature(&request.user_key, &signed, &request.signature)?;
-    claim_session(&state, &request.timestamp, &request.signature)?;
+    // Freshness only — the signature is CLAIMED last, just before the
+    // store write, so a transient refusal below (capacity, a relay
+    // that briefly fails to resolve, a DeviceCheck hiccup) does not
+    // burn it and the client's retry of the identical body can
+    // succeed.
+    check_session_freshness(&state, &request.timestamp)?;
     validate_device(&state, device_token.as_deref()).await?;
 
     // Global relay cap: the set this service would watch after the
@@ -171,6 +181,9 @@ async fn register(
     let device_id = util::sha256_hex(&apns_token);
     let encrypted_token = crypto::encrypt_for_storage(&apns_token, &state.storage_key)
         .map_err(Error::Internal)?;
+    // Everything fallible has passed; taking the signature single-use
+    // is the last step before the write it authorizes.
+    claim_session(&state, &request.signature)?;
     let now = OffsetDateTime::now_utc();
     state.store.upsert_registration(
         &device_id,
@@ -198,13 +211,15 @@ async fn unregister(
         &apns_token,
     );
     verify_user_signature(&request.user_key, &signed, &request.signature)?;
-    claim_session(&state, &request.timestamp, &request.signature)?;
+    check_session_freshness(&state, &request.timestamp)?;
     // No DeviceCheck on unregister: proving control of the token (the
     // envelope decrypted, and the signature covers its content) is
     // enough authority to delete, and deletion is the harmless
     // direction.
 
     let device_id = util::sha256_hex(&apns_token);
+    // Claim last, immediately before the delete it authorizes.
+    claim_session(&state, &request.signature)?;
     if state.store.delete_device(&device_id)? {
         state.registrations_changed.notify_waiters();
     }
@@ -267,9 +282,11 @@ fn verify_user_signature(user_key: &str, message: &[u8], signature: &str) -> Res
 
 /// A signed session is fresh and single-use. The signature covers a
 /// timestamp, so without a freshness check a captured body is
-/// replayable forever; taking the signature single-use closes the
-/// window entirely.
-fn claim_session(state: &AppState, timestamp: &str, signature: &str) -> Result<(), Error> {
+/// replayable forever; taking the signature single-use (see
+/// [`claim_session`]) closes the window entirely. Freshness is checked
+/// early because it is cheap; the claim happens last so that a refusal
+/// between the two does not burn the signature.
+fn check_session_freshness(state: &AppState, timestamp: &str) -> Result<(), Error> {
     let stamped = util::parse_timestamp(timestamp)
         .map_err(|e| Error::BadRequest(format!("timestamp: {e}")))?;
     let now = OffsetDateTime::now_utc();
@@ -280,6 +297,15 @@ fn claim_session(state: &AppState, timestamp: &str, signature: &str) -> Result<(
             state.config.session_max_skew_secs
         )));
     }
+    Ok(())
+}
+
+/// Take the signature single-use. Called immediately before the store
+/// write the session authorizes, after every other refusal has had its
+/// chance — a request refused for a transient reason must remain
+/// resubmittable as-is.
+fn claim_session(state: &AppState, signature: &str) -> Result<(), Error> {
+    let now = OffsetDateTime::now_utc();
     let retain_before = now.unix_timestamp() - state.config.session_max_skew_secs * 2;
     let fresh =
         state.store.claim_signature(signature, now.unix_timestamp(), retain_before)?;
@@ -290,15 +316,24 @@ fn claim_session(state: &AppState, timestamp: &str, signature: &str) -> Result<(
 }
 
 /// Require a fresh DeviceCheck token when the credentials are
-/// configured. An absent token is accepted (simulators cannot mint
-/// one), matching the moderation client's contract; a present token
-/// Apple rejects is refused.
+/// configured. A missing token is refused — before any network call —
+/// unless the operator opted out (`PUSH_ALLOW_NO_DEVICECHECK`) or the
+/// environment is development, where simulators cannot mint one. A
+/// present token Apple rejects is always refused.
 async fn validate_device(state: &AppState, device_token: Option<&[u8]>) -> Result<(), Error> {
     let Some(device_check) = &state.device_check else {
         return Ok(());
     };
     let Some(token) = device_token else {
-        return Ok(());
+        if state.config.allow_no_devicecheck
+            || state.config.devicecheck_environment
+                == crate::devicecheck::Environment::Development
+        {
+            return Ok(());
+        }
+        return Err(Error::SignatureInvalid(
+            "deviceToken is required: this service verifies device attestation".into(),
+        ));
     };
     let encoded = util::base64_encode(token);
     if device_check.validate(&encoded).await? {

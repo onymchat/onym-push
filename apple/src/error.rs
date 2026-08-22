@@ -55,15 +55,19 @@ impl Error {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = self.status();
-        // Internal detail stays in the log, not the response body.
-        if status == StatusCode::INTERNAL_SERVER_ERROR {
+        // Internal detail stays in the log, not the response body: the
+        // detail names store paths, crypto failures, and upstream
+        // errors, none of which a caller should learn.
+        let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %self, "request failed");
+            "internal error".to_string()
         } else {
             tracing::warn!(error = %self, "request refused");
-        }
+            self.to_string()
+        };
         let body = Json(json!({
             "error": self.code(),
-            "message": self.to_string(),
+            "message": message,
         }));
         (status, body).into_response()
     }

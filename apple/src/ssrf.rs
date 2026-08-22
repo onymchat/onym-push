@@ -88,6 +88,12 @@ fn is_global(addr: &IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_documentation()
+                // Multicast 224.0.0.0/4
+                || v4.is_multicast()
+                // Reserved 240.0.0.0/4
+                || octets[0] >= 240
+                // IETF protocol assignments 192.0.0.0/24
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
                 // CGNAT 100.64.0.0/10
                 || (octets[0] == 100 && (octets[1] & 0xC0) == 64)
                 // Benchmarking 198.18.0.0/15
@@ -98,8 +104,36 @@ fn is_global(addr: &IpAddr) -> bool {
                 return is_global(&IpAddr::V4(mapped));
             }
             let segments = v6.segments();
+            // Transition mechanisms embed an IPv4 address; an internal
+            // v4 wrapped in a global-looking v6 prefix must be judged
+            // by the v4 it reaches, like to_ipv4_mapped above.
+            let embedded = |hi: u16, lo: u16| {
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    (hi >> 8) as u8,
+                    hi as u8,
+                    (lo >> 8) as u8,
+                    lo as u8,
+                ))
+            };
+            // NAT64 64:ff9b::/96 — v4 in the last 32 bits.
+            if segments[..6] == [0x0064, 0xFF9B, 0, 0, 0, 0] {
+                return is_global(&embedded(segments[6], segments[7]));
+            }
+            // 6to4 2002::/16 — v4 in segments 1-2.
+            if segments[0] == 0x2002 {
+                return is_global(&embedded(segments[1], segments[2]));
+            }
+            // Teredo 2001::/32 — client v4 XORed with 0xFFFFFFFF in the
+            // last 32 bits. segments[1] == 0 distinguishes Teredo from
+            // the 2001:db8::/32 documentation range below, which shares
+            // the leading 0x2001.
+            if segments[0] == 0x2001 && segments[1] == 0x0000 {
+                return is_global(&embedded(!segments[6], !segments[7]));
+            }
             !(v6.is_loopback()
                 || v6.is_unspecified()
+                // Multicast ff00::/8
+                || v6.is_multicast()
                 // Unique-local fc00::/7
                 || (segments[0] & 0xFE00) == 0xFC00
                 // Link-local fe80::/10

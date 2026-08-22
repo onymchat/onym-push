@@ -134,6 +134,10 @@ impl Store {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM push_state WHERE device_id = ?1", params![device_id])?;
+        // Explicit, though CASCADE also covers it: the foreign_keys
+        // pragma is applied best-effort at open, so the cascade is
+        // belt-and-braces rather than the only mechanism.
+        tx.execute("DELETE FROM subscriptions WHERE device_id = ?1", params![device_id])?;
         let deleted = tx.execute("DELETE FROM devices WHERE device_id = ?1", params![device_id])?;
         tx.commit()?;
         Ok(deleted > 0)
@@ -223,6 +227,13 @@ impl Store {
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM push_state WHERE device_id IN
+             (SELECT device_id FROM devices WHERE refreshed_at < ?1)",
+            params![refreshed_before],
+        )?;
+        // Explicit for the same reason as in delete_device: CASCADE is
+        // belt-and-braces, not the only mechanism.
+        tx.execute(
+            "DELETE FROM subscriptions WHERE device_id IN
              (SELECT device_id FROM devices WHERE refreshed_at < ?1)",
             params![refreshed_before],
         )?;

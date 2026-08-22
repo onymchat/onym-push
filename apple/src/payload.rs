@@ -47,16 +47,24 @@ fn bytes(
 }
 
 /// SHA-256 over the subscription list **exactly as transmitted**: each
-/// `(tag, relay)` pair in wire order, encoded as `len32(tag) || tag ||
-/// len32(relay) || relay`. No sorting and no normalization on either
-/// side — the signature covers the request's literal content, so the
-/// server's URL normalization can never diverge from what the client
-/// signed. Length prefixes make the encoding injective.
-pub fn subscriptions_digest(pairs: &[(String, String)]) -> [u8; 32] {
+/// entry in wire order, encoded as `len32(tag) || tag ||
+/// be32(relays.count) || (len32(relay) || relay)*`. The relay count
+/// binds the grouping — the same flat (tag, relay) sequence split into
+/// different entries digests differently, so a re-grouped list can
+/// never verify against the original signature. No sorting, no
+/// deduplication, and no normalization on either side — the signature
+/// covers the request's literal content, so the server's URL
+/// normalization can never diverge from what the client signed. An
+/// entry with an empty relay array still contributes bytes: its tag
+/// and a zero count. Length prefixes make the encoding injective.
+pub fn subscriptions_digest(entries: &[(String, Vec<String>)]) -> [u8; 32] {
     let mut bytes = Vec::new();
-    for (tag, relay) in pairs {
+    for (tag, relays) in entries {
         append(&mut bytes, tag.as_bytes());
-        append(&mut bytes, relay.as_bytes());
+        bytes.extend_from_slice(&(relays.len() as u32).to_be_bytes());
+        for relay in relays {
+            append(&mut bytes, relay.as_bytes());
+        }
     }
     Sha256::digest(&bytes).into()
 }

@@ -21,7 +21,13 @@ in logs only at debug level.
   set. Authenticated by a single-use Ed25519 session signature
   (context `onym-push-register-v1`, mirrored byte-for-byte by
   `PushRegistrationPayload.swift`) plus a fresh DeviceCheck token when
-  configured.
+  configured. With DeviceCheck configured, a request without a
+  `deviceToken` is refused unless `PUSH_DEVICECHECK_ENV=development`
+  (simulators cannot mint a token) or the operator sets
+  `PUSH_ALLOW_NO_DEVICECHECK=true`. The signature is claimed
+  single-use only after every other check passes, so a transient
+  refusal (capacity, relay resolution) leaves the request
+  resubmittable as-is.
 - `POST /v1/unregister` — idempotent delete, same session shape
   (context `onym-push-unregister-v1`), no DeviceCheck required.
 

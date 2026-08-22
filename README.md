@@ -27,7 +27,10 @@ group-level topic table:
 Senders never contact this service. Registration is authenticated the way the
 moderation backend authenticates sessions: a fresh platform device attestation
 (DeviceCheck on Apple) plus a single-use Ed25519 signature over a
-domain-separated, length-prefixed payload. The signing key is verified and
+domain-separated, length-prefixed payload. When attestation is configured, a
+registration without one is refused — except in the development environment
+(simulators cannot mint an attestation) or under an explicit operator opt-out
+(`PUSH_ALLOW_NO_DEVICECHECK`). The signing key is verified and
 then **discarded** — it is never stored, so registrations are not linkable to
 identities.
 
@@ -39,3 +42,10 @@ Can (residual, documented deliberately): the inbox-tag ↔ push-token mapping
 (that is the service's one table); which relays a device registered; coarse
 per-tag traffic timing, blurred by jitter and collapse. No request IPs and no
 tags are written to logs at the default level.
+
+Residual risk, accepted deliberately: registration abuse — a device spending
+its per-device caps to crowd the bounded global relay pool — is bounded by
+DeviceCheck (each abuser must be a genuine Apple device) and by the caps
+themselves, not eliminated. A capacity refusal consumes nothing: the session
+signature stays unclaimed, so a legitimate retry of the identical request
+succeeds once room exists.

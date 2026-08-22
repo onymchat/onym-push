@@ -28,9 +28,18 @@ pub struct Config {
     pub devicecheck_key_id: Option<String>,
     pub devicecheck_team_id: Option<String>,
     pub devicecheck_environment: Environment,
+    /// When DeviceCheck is configured, a registration without a
+    /// deviceToken is refused — unless the environment is Development
+    /// (simulators cannot mint a token) or this explicit opt-out is
+    /// set. Default false: attestation configured means attestation
+    /// required.
+    pub allow_no_devicecheck: bool,
 
     /// The relay watched even when nobody registered it explicitly.
-    /// Exempt from `max_relays_global`, not from validation.
+    /// Exempt from `max_relays_global`, not from validation. Normalized
+    /// at boot so comparisons against normalized registered relays
+    /// (cap exemption, resolve skip) cannot miss on case or a trailing
+    /// slash.
     pub default_relay: String,
 
     /// Per-device and global caps on what a registration may ask for.
@@ -79,6 +88,8 @@ impl Config {
 
         let default_relay =
             env::var("PUSH_DEFAULT_RELAY").unwrap_or_else(|_| "wss://nostr.onym.app".into());
+        let default_relay = crate::ssrf::normalize_relay_url(&default_relay)
+            .map_err(|e| format!("PUSH_DEFAULT_RELAY is not a valid relay URL — {e}"))?;
 
         Ok(Self {
             bind_addr,
@@ -93,6 +104,7 @@ impl Config {
             devicecheck_key_id,
             devicecheck_team_id,
             devicecheck_environment,
+            allow_no_devicecheck: parse_or("PUSH_ALLOW_NO_DEVICECHECK", false)?,
             default_relay,
             max_tags_per_device: parse_or("PUSH_MAX_TAGS_PER_DEVICE", 16)?,
             max_relays_per_tag: parse_or("PUSH_MAX_RELAYS_PER_TAG", 4)?,
@@ -135,6 +147,10 @@ accepted on the session signature alone):
   PUSH_DEVICECHECK_KEY_ID       10-character key id
   PUSH_DEVICECHECK_TEAM_ID      10-character Apple team id
   PUSH_DEVICECHECK_ENV          production | development (default: production)
+  PUSH_ALLOW_NO_DEVICECHECK     true | false (default: false). When DeviceCheck
+                                is configured, a registration without a
+                                deviceToken is refused unless the environment is
+                                development or this opt-out is set.
 
 Optional:
   PUSH_BIND                     Listen address (default: 0.0.0.0:8080)
@@ -171,7 +187,7 @@ fn read_key(path_var: &str, pem_var: &str) -> Result<Option<Vec<u8>>, String> {
 
 fn parse_or<T: std::str::FromStr>(var: &str, default: T) -> Result<T, String> {
     match env::var(var) {
-        Ok(raw) => raw.parse().map_err(|_| format!("{var} {raw:?} is not a number")),
+        Ok(raw) => raw.parse().map_err(|_| format!("{var} {raw:?} cannot be parsed")),
         Err(_) => Ok(default),
     }
 }
