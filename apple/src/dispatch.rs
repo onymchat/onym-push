@@ -17,14 +17,25 @@
 //! subscribed to the same tag on other relays. The collapse key stays
 //! (device, tag), so an event mirrored across a device's relays is
 //! still a single push.
+//!
+//! Structure of the loop: three `select!` arms that never block each
+//! other. Matched events drain continuously; an expired queue entry
+//! spawns its send into a `JoinSet` gated by a semaphore whose permit
+//! is acquired INSIDE the spawned task; completions come back through
+//! `join_next` and do all Store bookkeeping on the main task. A
+//! (device, tag) key stays in `pending` from enqueue until its send
+//! COMPLETES — releasing it at expiry would let an event arriving
+//! during the up-to-15s send window fire a second push inside the
+//! min-interval floor.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hmac::{Hmac, Mac};
+use hkdf::Hkdf;
 use rand::Rng;
 use sha2::Sha256;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::time::DelayQueue;
 
@@ -35,8 +46,6 @@ use crate::crypto;
 /// APNs sends in flight at once. One slow request must not serialize
 /// the whole dispatcher behind its timeout.
 const MAX_IN_FLIGHT: usize = 16;
-/// Delay before the single retry a transient APNs refusal earns.
-const RETRY_DELAY_SECS: u64 = 30;
 
 /// A queued wake: which device, for which tag, seen on which relay,
 /// and whether this is already the one permitted retry.
@@ -47,14 +56,26 @@ struct PendingPush {
     is_retry: bool,
 }
 
+/// What a completed send task reports back to the main loop, which
+/// owns all Store bookkeeping.
+struct Completed {
+    push: PendingPush,
+    result: PushResult,
+}
+
 pub struct Dispatcher {
     state: Arc<AppState>,
     apns: Option<Arc<ApnsClient>>,
+    /// The storage key, HKDF-extracted once at construction; collapse
+    /// ids are per-(device, tag) expansions of it. The raw AEAD key is
+    /// never reused directly across primitives.
+    collapse_kdf: Hkdf<Sha256>,
 }
 
 impl Dispatcher {
     pub fn new(state: Arc<AppState>, apns: Option<ApnsClient>) -> Self {
-        Self { state, apns: apns.map(Arc::new) }
+        let collapse_kdf = Hkdf::<Sha256>::new(Some(b"onym-push"), &state.storage_key);
+        Self { state, apns: apns.map(Arc::new), collapse_kdf }
     }
 
     /// Consume matched (tag, relay) pairs from the watcher and turn
@@ -64,7 +85,12 @@ impl Dispatcher {
         let this = Arc::new(self);
         let mut queue: DelayQueue<PendingPush> = DelayQueue::new();
         let mut pending: HashSet<(String, String)> = HashSet::new();
-        let mut in_flight: JoinSet<Option<PendingPush>> = JoinSet::new();
+        let mut in_flight: JoinSet<Completed> = JoinSet::new();
+        // Maps a spawned task back to its pending key, so even a task
+        // that panics (JoinError carries no payload) cannot leak its
+        // key into `pending` and permanently mute the (device, tag).
+        let mut task_keys: HashMap<tokio::task::Id, (String, String)> = HashMap::new();
+        let semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
 
         loop {
             tokio::select! {
@@ -75,49 +101,98 @@ impl Dispatcher {
                 Some(expired) = futures_util::StreamExt::next(&mut queue),
                     if !pending.is_empty() =>
                 {
+                    // The key stays in `pending` until the send task
+                    // completes (see the module doc); only a push with
+                    // nothing to send releases it here.
                     let push = expired.into_inner();
-                    pending.remove(&(push.device_id.clone(), push.tag.clone()));
-                    // At the concurrency cap, wait for a send to
-                    // finish before firing the next.
-                    while in_flight.len() >= MAX_IN_FLIGHT {
-                        match in_flight.join_next().await {
-                            Some(done) => {
-                                Self::note_completion(done, &mut queue, &mut pending)
-                            }
-                            None => break,
+                    match this.prepare(&push) {
+                        None => {
+                            pending.remove(&(push.device_id.clone(), push.tag.clone()));
+                        }
+                        Some((apns, token_hex, collapse_id)) => {
+                            let key = (push.device_id.clone(), push.tag.clone());
+                            let semaphore = Arc::clone(&semaphore);
+                            let handle = in_flight.spawn(async move {
+                                // The permit is acquired inside the
+                                // task: at the concurrency cap the
+                                // TASK waits, never this loop.
+                                let _permit = semaphore
+                                    .acquire_owned()
+                                    .await
+                                    .expect("dispatcher semaphore is never closed");
+                                let result = apns.send_wake(&token_hex, &collapse_id).await;
+                                Completed { push, result }
+                            });
+                            task_keys.insert(handle.id(), key);
                         }
                     }
-                    let sender = Arc::clone(&this);
-                    in_flight.spawn(async move { sender.fire(push).await });
                 }
-                Some(done) = in_flight.join_next(), if !in_flight.is_empty() => {
-                    Self::note_completion(done, &mut queue, &mut pending);
+                Some(done) = in_flight.join_next_with_id(), if !in_flight.is_empty() => {
+                    match done {
+                        Ok((id, completed)) => {
+                            if let Some(key) = task_keys.remove(&id) {
+                                pending.remove(&key);
+                            }
+                            this.settle(completed, &mut queue, &mut pending);
+                        }
+                        Err(e) => {
+                            if let Some(key) = task_keys.remove(&e.id()) {
+                                pending.remove(&key);
+                            }
+                            tracing::warn!(error = %e, "push send task failed");
+                        }
+                    }
                 }
             }
         }
     }
 
-    /// A completed send that asked for a retry is re-queued once, with
-    /// the same (device, tag) collapse as any other pending push.
-    fn note_completion(
-        done: Result<Option<PendingPush>, tokio::task::JoinError>,
+    /// Store bookkeeping for a completed send, on the main task. A
+    /// transient refusal earns one retry, routed through the SAME
+    /// floor-and-jitter scheduling as a fresh event — a flat retry
+    /// delay would re-synchronize devices onto one tick and undo the
+    /// jitter.
+    fn settle(
+        &self,
+        completed: Completed,
         queue: &mut DelayQueue<PendingPush>,
         pending: &mut HashSet<(String, String)>,
     ) {
-        let retry = match done {
-            Ok(retry) => retry,
-            Err(e) => {
-                tracing::warn!(error = %e, "push send task failed");
-                return;
+        let push = completed.push;
+        match completed.result {
+            PushResult::Success => {
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                if let Err(e) = self.state.store.set_last_pushed(&push.device_id, &push.tag, now)
+                {
+                    tracing::warn!(error = %e, "push bookkeeping failed");
+                }
             }
-        };
-        if let Some(push) = retry {
-            let key = (push.device_id.clone(), push.tag.clone());
-            if pending.contains(&key) {
-                return;
+            PushResult::Gone => {
+                // The token is dead at Apple; the registration is dead
+                // weight here. Delete and let the pool shrink.
+                match self.state.store.delete_device(&push.device_id) {
+                    Ok(true) => self.state.registrations_changed.notify_waiters(),
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(error = %e, "gone-device delete failed"),
+                }
             }
-            pending.insert(key);
-            queue.insert(push, Duration::from_secs(RETRY_DELAY_SECS));
+            PushResult::Retry(e) if !push.is_retry => {
+                tracing::warn!(error = %e, "push deferred for one retry");
+                self.enqueue_device(
+                    push.device_id,
+                    push.tag,
+                    push.relay_url,
+                    true,
+                    queue,
+                    pending,
+                );
+            }
+            PushResult::Retry(e) => {
+                tracing::warn!(error = %e, "push failed on its retry");
+            }
+            PushResult::Error(e) => {
+                tracing::warn!(error = %e, "push failed");
+            }
         }
     }
 
@@ -135,38 +210,53 @@ impl Dispatcher {
                 return;
             }
         };
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         for (device_id, _) in devices {
-            let key = (device_id.clone(), tag.to_string());
-            // Already queued: the pending push covers this event too.
-            if pending.contains(&key) {
-                continue;
-            }
-            let last = self.state.store.last_pushed_at(&device_id, tag).unwrap_or(0);
-            let floor =
-                (last + self.state.config.min_interval_secs as i64 - now).max(0) as u64;
-            let jitter =
-                rand::thread_rng().gen_range(0..=self.state.config.jitter_max_secs);
-            pending.insert(key);
-            queue.insert(
-                PendingPush {
-                    device_id,
-                    tag: tag.to_string(),
-                    relay_url: relay_url.to_string(),
-                    is_retry: false,
-                },
-                Duration::from_secs(floor + jitter),
+            self.enqueue_device(
+                device_id,
+                tag.to_string(),
+                relay_url.to_string(),
+                false,
+                queue,
+                pending,
             );
         }
     }
 
-    /// Send one wake. Returns the push to re-queue when APNs asked for
-    /// a retry and this attempt was not already the retry.
-    async fn fire(&self, push: PendingPush) -> Option<PendingPush> {
-        let Some(apns) = &self.apns else { return None };
-        // Re-read at fire time, through the same (tag, relay)-scoped
-        // query that enqueued it: an unregister during the delay means
-        // no push, not a push to a deleted registration.
+    /// Schedule one (device, tag) wake: min-interval floor from the
+    /// store, plus a fresh uniform jitter. The single scheduling path
+    /// for fresh events and retries alike.
+    fn enqueue_device(
+        &self,
+        device_id: String,
+        tag: String,
+        relay_url: String,
+        is_retry: bool,
+        queue: &mut DelayQueue<PendingPush>,
+        pending: &mut HashSet<(String, String)>,
+    ) {
+        let key = (device_id.clone(), tag.clone());
+        // Already queued or in flight: that push covers this event too.
+        if pending.contains(&key) {
+            return;
+        }
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let last = self.state.store.last_pushed_at(&device_id, &tag).unwrap_or(0);
+        let floor = (last + self.state.config.min_interval_secs as i64 - now).max(0) as u64;
+        let jitter = rand::thread_rng().gen_range(0..=self.state.config.jitter_max_secs);
+        pending.insert(key);
+        queue.insert(
+            PendingPush { device_id, tag, relay_url, is_retry },
+            Duration::from_secs(floor + jitter),
+        );
+    }
+
+    /// Everything a send needs, gathered on the main task so the
+    /// spawned task touches no Store. Re-reads the registration at
+    /// fire time, through the same (tag, relay)-scoped query that
+    /// enqueued it: an unregister during the delay means no push, not
+    /// a push to a deleted registration. `None` means nothing to send.
+    fn prepare(&self, push: &PendingPush) -> Option<(Arc<ApnsClient>, String, String)> {
+        let apns = self.apns.as_ref()?;
         let devices = match self
             .state
             .store
@@ -178,12 +268,9 @@ impl Dispatcher {
                 return None;
             }
         };
-        let Some((_, encrypted_token)) =
-            devices.iter().find(|(id, _)| *id == push.device_id)
-        else {
-            return None;
-        };
-        let token = match crypto::decrypt_from_storage(encrypted_token, &self.state.storage_key)
+        let (_, encrypted_token) =
+            devices.into_iter().find(|(id, _)| *id == push.device_id)?;
+        let token = match crypto::decrypt_from_storage(&encrypted_token, &self.state.storage_key)
         {
             Ok(t) => t,
             Err(e) => {
@@ -191,51 +278,28 @@ impl Dispatcher {
                 return None;
             }
         };
-        let result = apns
-            .send_wake(&hex::encode(token), &self.collapse_id(&push.device_id, &push.tag))
-            .await;
-        match result {
-            PushResult::Success => {
-                let now = time::OffsetDateTime::now_utc().unix_timestamp();
-                if let Err(e) =
-                    self.state.store.set_last_pushed(&push.device_id, &push.tag, now)
-                {
-                    tracing::warn!(error = %e, "push bookkeeping failed");
-                }
-                None
-            }
-            PushResult::Gone => {
-                // The token is dead at Apple; the registration is dead
-                // weight here. Delete and let the pool shrink.
-                match self.state.store.delete_device(&push.device_id) {
-                    Ok(true) => self.state.registrations_changed.notify_waiters(),
-                    Ok(false) => {}
-                    Err(e) => tracing::warn!(error = %e, "gone-device delete failed"),
-                }
-                None
-            }
-            PushResult::Retry(e) if !push.is_retry => {
-                tracing::warn!(error = %e, "push deferred for one retry");
-                Some(PendingPush { is_retry: true, ..push })
-            }
-            PushResult::Retry(e) => {
-                tracing::warn!(error = %e, "push failed on its retry");
-                None
-            }
-            PushResult::Error(e) => {
-                tracing::warn!(error = %e, "push failed");
-                None
-            }
-        }
+        Some((
+            Arc::clone(apns),
+            hex::encode(token),
+            self.collapse_id(&push.device_id, &push.tag),
+        ))
     }
 
-    /// Stable per-(device, tag), opaque to Apple: keyed on the storage
-    /// key, so the collapse id discloses nothing about tag or token.
+    /// Stable per-(device, tag), opaque to Apple. HKDF-Expand as a
+    /// PRF: the storage key was extracted once (salt "onym-push") at
+    /// construction, and each (device, tag) gets its own expansion
+    /// under a domain-separating info — the raw AEAD key never doubles
+    /// as a MAC key. device_id (64 hex chars) and tag (16 hex chars)
+    /// are fixed-length, so the concatenation is injective.
     fn collapse_id(&self, device_id: &str, tag: &str) -> String {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.state.storage_key)
-            .expect("HMAC accepts any key length");
-        mac.update(device_id.as_bytes());
-        mac.update(tag.as_bytes());
-        hex::encode(mac.finalize().into_bytes())[..16].to_string()
+        let mut info = Vec::with_capacity(11 + device_id.len() + tag.len());
+        info.extend_from_slice(b"collapse-id");
+        info.extend_from_slice(device_id.as_bytes());
+        info.extend_from_slice(tag.as_bytes());
+        let mut out = [0u8; 32];
+        self.collapse_kdf
+            .expand(&info, &mut out)
+            .expect("32 bytes is a valid HKDF-SHA256 output length");
+        hex::encode(out)[..16].to_string()
     }
 }

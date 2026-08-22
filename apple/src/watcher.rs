@@ -72,7 +72,13 @@ impl SeenEvents {
         }
         self.set.insert(id.to_string());
         self.order.push_back(id.to_string());
-        while self.order.len() > 1000 {
+        // Sized against the 600s reconnect lookback, not against a
+        // steady state: a reconnect can replay ten minutes of matched
+        // events, and an LRU smaller than the replay would evict the
+        // ids mid-replay and re-wake devices for events already seen.
+        // 5000 ids (~64 hex chars each) is a few hundred KB per relay —
+        // the tradeoff is memory per connection, spent deliberately.
+        while self.order.len() > 5000 {
             if let Some(old) = self.order.pop_front() {
                 self.set.remove(&old);
             }
@@ -241,13 +247,23 @@ async fn run_relay(
         loop {
             tokio::select! {
                 message = stream.next() => {
-                    last_received = Instant::now();
+                    // Liveness credit only for frames the relay got
+                    // right: parsed protocol text, and protocol-level
+                    // ping/pong. A relay emitting garbage must not
+                    // satisfy the read timeout forever on the strength
+                    // of the garbage arriving.
                     match message {
                         Some(Ok(Message::Text(text))) => {
-                            handle_event(&text, &url, &tags, &dispatch_tx, &seen).await;
+                            if handle_event(&text, &url, &tags, &dispatch_tx, &seen).await {
+                                last_received = Instant::now();
+                            }
                         }
                         Some(Ok(Message::Ping(data))) => {
+                            last_received = Instant::now();
                             let _ = sink.send(Message::Pong(data)).await;
+                        }
+                        Some(Ok(Message::Pong(_))) => {
+                            last_received = Instant::now();
                         }
                         Some(Ok(Message::Close(_))) | None => break,
                         Some(Err(e)) => {
@@ -369,24 +385,38 @@ where
     sink.send(Message::Text(req.to_string())).await.map_err(|_| ())
 }
 
+/// Returns whether the frame parsed as a protocol message — the
+/// caller's liveness credit — independent of whether it dispatched.
 async fn handle_event(
     text: &str,
     relay_url: &str,
     tags: &BTreeSet<String>,
     dispatch_tx: &mpsc::Sender<(String, String)>,
     seen: &Arc<Mutex<SeenEvents>>,
-) {
-    let Ok(message) = serde_json::from_str::<Value>(text) else { return };
-    let Some(parts) = message.as_array() else { return };
+) -> bool {
+    let Ok(message) = serde_json::from_str::<Value>(text) else { return false };
+    let Some(parts) = message.as_array() else { return false };
     if parts.len() < 3
         || parts[0].as_str() != Some("EVENT")
         || parts[1].as_str() != Some(SUBSCRIPTION_ID)
     {
-        return;
+        // EOSE, NOTICE, OK, and the rest of the protocol count as
+        // live; they just dispatch nothing.
+        return !parts.is_empty() && parts[0].as_str().is_some();
     }
     let event = &parts[2];
-    let Some(event_id) = event.get("id").and_then(Value::as_str) else { return };
-    let Some(event_tags) = event.get("tags").and_then(Value::as_array) else { return };
+    let Some(event_id) = event.get("id").and_then(Value::as_str) else { return true };
+    // The REQ filter asked for the inbox kinds, but the filter is a
+    // request, not a guarantee — an event of any other kind must not
+    // wake anyone, whatever the relay chose to send.
+    let kind_matches = event
+        .get("kind")
+        .and_then(Value::as_u64)
+        .is_some_and(|kind| u32::try_from(kind).is_ok_and(|k| INBOX_KINDS.contains(&k)));
+    if !kind_matches {
+        return true;
+    }
+    let Some(event_tags) = event.get("tags").and_then(Value::as_array) else { return true };
     let mut matched: BTreeSet<&str> = BTreeSet::new();
     for entry in event_tags {
         let Some(pair) = entry.as_array() else { continue };
@@ -402,17 +432,18 @@ async fn handle_event(
         }
     }
     if matched.is_empty() {
-        return;
+        return true;
     }
     // Dedupe AFTER matching: only a matched event may consume an LRU
     // slot, so a relay streaming harvested event ids cannot evict the
     // ids of real events and re-trigger their pushes.
     if !seen.lock().unwrap().insert(event_id) {
-        return;
+        return true;
     }
     for tag in matched {
         let _ = dispatch_tx.send((tag.to_string(), relay_url.to_string())).await;
     }
+    true
 }
 
 async fn sleep_backoff(current: u64) -> u64 {

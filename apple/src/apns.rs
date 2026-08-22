@@ -102,6 +102,17 @@ impl ApnsClient {
                 "sound": "default"
             }
         });
+        // A short expiration bounds the wake in time: an undelivered
+        // push surfacing hours later — long after the jitter window it
+        // was scheduled into — would contradict the timing story the
+        // jitter and collapse exist to tell. Ten minutes is enough for
+        // any transient APNs-side delay; after that the wake is stale
+        // and Apple should drop it.
+        let expiration = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            + 600;
         let response = self
             .client
             .post(format!("{}/3/device/{device_token_hex}", self.host))
@@ -109,6 +120,7 @@ impl ApnsClient {
             .header("apns-topic", &self.bundle_id)
             .header("apns-push-type", "alert")
             .header("apns-priority", "10")
+            .header("apns-expiration", expiration.to_string())
             .header("apns-collapse-id", collapse_id)
             .json(&payload)
             .send()
@@ -117,17 +129,39 @@ impl ApnsClient {
             Ok(r) => r,
             Err(e) => return PushResult::Error(format!("APNs unreachable: {e}")),
         };
-        match response.status().as_u16() {
+        let status = response.status().as_u16();
+        if status_invalidates_bearer(status) {
+            // ExpiredProviderToken / InvalidProviderToken: without
+            // this, the bad cached JWT would be re-served for up to 50
+            // minutes of total delivery failure. Clearing it makes the
+            // retry mint a fresh one.
+            self.token.lock().unwrap().0.clear();
+        }
+        match status {
             200 => PushResult::Success,
             410 => PushResult::Gone,
-            status @ (429 | 503) => {
+            403 => {
+                let body = response.text().await.unwrap_or_default();
+                PushResult::Retry(format!(
+                    "APNs 403 (provider token rejected; cache cleared): {body}"
+                ))
+            }
+            429 | 503 => {
                 let body = response.text().await.unwrap_or_default();
                 PushResult::Retry(format!("APNs {status}: {body}"))
             }
-            status => {
+            _ => {
                 let body = response.text().await.unwrap_or_default();
                 PushResult::Error(format!("APNs {status}: {body}"))
             }
         }
     }
+}
+
+/// Whether an APNs status means the cached provider JWT is bad and
+/// must be discarded before the retry. 403 covers ExpiredProviderToken
+/// and InvalidProviderToken; no other status implicates the bearer.
+/// A free function so the mapping is testable without a network.
+pub fn status_invalidates_bearer(status: u16) -> bool {
+    status == 403
 }
