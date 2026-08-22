@@ -28,12 +28,59 @@ use x25519_dalek::{PublicKey, StaticSecret};
 /// interchangeable inputs.
 const ENVELOPE_HKDF_SALT: &[u8] = b"onym-push-token-v1";
 
+/// Create the data directory owner-only (0700). `DirBuilder` applies
+/// the mode only to directories it creates — an existing directory
+/// keeps its permissions, so a deployment that already chose them is
+/// left alone.
+fn create_data_dir(data_dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data_dir)
+        .map_err(|e| format!("create data directory: {e}"))
+}
+
+/// Write key material readable by the owner alone (0600), and never
+/// over an existing file — two racing first boots must not silently
+/// truncate each other's key.
+fn write_key_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    file.write_all(bytes).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// An existing key file that is group- or other-readable gets a warning
+/// rather than a refusal: killing a running deployment over permissions
+/// it has lived with would be worse than telling the operator to fix
+/// them. New files are always created 0600.
+fn warn_if_readable_by_others(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %path.display(),
+                mode = format!("{:o}", mode & 0o777),
+                "key file is readable by group or others — chmod 600 it"
+            );
+        }
+    }
+}
+
 /// Load an existing X25519 keypair from disk, or generate and persist
 /// one. Rotating this key only breaks in-flight registrations — the
 /// client fetches the current public key before each register call.
 pub fn load_or_create_keypair(data_dir: &Path) -> Result<(StaticSecret, PublicKey), String> {
     let key_path = data_dir.join("x25519_private.key");
     if key_path.exists() {
+        warn_if_readable_by_others(&key_path);
         let bytes =
             fs::read(&key_path).map_err(|e| format!("read X25519 private key: {e}"))?;
         let arr: [u8; 32] = bytes
@@ -47,8 +94,8 @@ pub fn load_or_create_keypair(data_dir: &Path) -> Result<(StaticSecret, PublicKe
         rand::thread_rng().fill_bytes(&mut key_bytes);
         let secret = StaticSecret::from(key_bytes);
         let public = PublicKey::from(&secret);
-        fs::create_dir_all(data_dir).map_err(|e| format!("create data directory: {e}"))?;
-        fs::write(&key_path, key_bytes).map_err(|e| format!("write X25519 key: {e}"))?;
+        create_data_dir(data_dir)?;
+        write_key_file(&key_path, &key_bytes)?;
         tracing::info!(path = %key_path.display(), "generated envelope keypair");
         Ok((secret, public))
     }
@@ -58,6 +105,7 @@ pub fn load_or_create_keypair(data_dir: &Path) -> Result<(StaticSecret, PublicKe
 pub fn load_or_create_storage_key(data_dir: &Path) -> Result<[u8; 32], String> {
     let key_path = data_dir.join("storage.key");
     if key_path.exists() {
+        warn_if_readable_by_others(&key_path);
         let bytes = fs::read(&key_path).map_err(|e| format!("read storage key: {e}"))?;
         bytes
             .try_into()
@@ -65,8 +113,8 @@ pub fn load_or_create_storage_key(data_dir: &Path) -> Result<[u8; 32], String> {
     } else {
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
-        fs::create_dir_all(data_dir).map_err(|e| format!("create data directory: {e}"))?;
-        fs::write(&key_path, key).map_err(|e| format!("write storage key: {e}"))?;
+        create_data_dir(data_dir)?;
+        write_key_file(&key_path, &key)?;
         tracing::info!(path = %key_path.display(), "generated storage key");
         Ok(key)
     }

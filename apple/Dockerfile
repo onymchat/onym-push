@@ -19,6 +19,13 @@ RUN apt-get update \
 # at runtime beyond the TLS trust store.
 COPY --from=builder /build/target/release/onym-push-apple /usr/local/bin/onym-push-apple
 
+# Nothing here needs root. A named volume copies /data's ownership from
+# the image on first use, so chowning it here is what lets the non-root
+# process write its store and keys.
+RUN useradd --system --home-dir /data --shell /usr/sbin/nologin push \
+    && mkdir -p /data && chown push:push /data && chmod 700 /data
+USER push
+
 # The store, storage key, and X25519 envelope key live on a volume; the
 # APNs .p8 is mounted read-only or passed inline.
 VOLUME ["/data"]

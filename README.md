@@ -43,9 +43,16 @@ Can (residual, documented deliberately): the inbox-tag ↔ push-token mapping
 per-tag traffic timing, blurred by jitter and collapse. No request IPs and no
 tags are written to logs at the default level.
 
-Residual risk, accepted deliberately: registration abuse — a device spending
-its per-device caps to crowd the bounded global relay pool — is bounded by
-DeviceCheck (each abuser must be a genuine Apple device) and by the caps
-themselves, not eliminated. A capacity refusal consumes nothing: the session
-signature stays unclaimed, so a legitimate retry of the identical request
-succeeds once room exists.
+Residual risk, accepted deliberately: registration abuse of the bounded global
+relay pool. Be precise about what bounds it. A "device" here is
+`sha256(apns_token)`, and nothing binds that token to the attested device — a
+single genuine Apple device can mint unlimited fabricated tokens, each a fresh
+device as far as the per-device caps can see. The per-device caps are therefore
+hygiene against buggy clients, **not** a security bound. The actual bound is
+the global relay cap plus required attestation: filling the pool takes at least
+one genuine Apple device, and the pool can never exceed its configured size. A
+determined attested abuser can still fill the third-party-relay pool for
+everyone. The degraded state is "no third-party relays for anyone" — service on
+the default relay is unaffected. A capacity refusal consumes nothing: the
+session signature stays unclaimed, so a legitimate retry of the identical
+request succeeds once room exists.

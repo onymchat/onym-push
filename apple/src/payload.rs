@@ -54,9 +54,11 @@ fn bytes(
 /// never verify against the original signature. No sorting, no
 /// deduplication, and no normalization on either side — the signature
 /// covers the request's literal content, so the server's URL
-/// normalization can never diverge from what the client signed. An
-/// entry with an empty relay array still contributes bytes: its tag
-/// and a zero count. Length prefixes make the encoding injective.
+/// normalization can never diverge from what the client signed. The
+/// encoding binds an empty-relay entry (its tag and a zero count) if
+/// one is present, but the server refuses such entries — the Swift
+/// client must not send them. Length prefixes make the encoding
+/// injective.
 pub fn subscriptions_digest(entries: &[(String, Vec<String>)]) -> [u8; 32] {
     let mut bytes = Vec::new();
     for (tag, relays) in entries {

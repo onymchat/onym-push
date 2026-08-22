@@ -10,7 +10,7 @@ axum = "0.7"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tower-http = { version = "0.5", features = ["limit", "trace"] }
+tower-http = { version = "0.5", features = ["limit"] }
 base64 = "0.22"
 hex = "0.4"
 # rustls-tls keeps us off OpenSSL — the runtime image is debian:bookworm-slim
@@ -30,9 +30,10 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 aes-gcm = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 hkdf = "0.12"
-hmac = "0.12"
 rand = "0.8"
 url = "2"
+# Concurrent DNS pre-checks on the register path.
+futures-util = "0.3"
 thiserror = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

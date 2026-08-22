@@ -93,15 +93,43 @@ impl Store {
     /// subscription set, so tag rotation, identity deletion, and relay
     /// changes are all this one idempotent call. An empty `subs` keeps
     /// the device row (push stays enabled) with nothing watched.
+    ///
+    /// The global relay cap is enforced HERE, inside the transaction —
+    /// a check outside it would race a concurrent registration into the
+    /// pool. The count is taken after this device's own rows are
+    /// deleted, so a rotation {A,B}→{C,D} near capacity is measured
+    /// against the pool it would actually leave behind, not charged for
+    /// relays it is giving up. `exempt_relay` (the operator's default
+    /// relay, normalized) never counts.
+    ///
+    /// The single-use session claim also happens in this transaction:
+    /// a capacity rollback un-claims the signature with everything
+    /// else, so the client's retry of the identical body stays valid.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_registration(
         &self,
         device_id: &str,
         encrypted_token: &[u8],
         subs: &[(String, String)],
         now: i64,
+        signature: &str,
+        signature_retain_before: i64,
+        max_relays_global: usize,
+        exempt_relay: &str,
     ) -> Result<(), Error> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM seen_signatures WHERE seen_at < ?1",
+            params![signature_retain_before],
+        )?;
+        let claimed = tx.execute(
+            "INSERT OR IGNORE INTO seen_signatures (signature, seen_at) VALUES (?1, ?2)",
+            params![signature, now],
+        )?;
+        if claimed != 1 {
+            return Err(Error::SignatureInvalid("session signature already used".into()));
+        }
         tx.execute(
             "INSERT INTO devices (device_id, encrypted_token, created_at, refreshed_at)
              VALUES (?1, ?2, ?3, ?3)
@@ -111,6 +139,24 @@ impl Store {
             params![device_id, encrypted_token, now],
         )?;
         tx.execute("DELETE FROM subscriptions WHERE device_id = ?1", params![device_id])?;
+        // The pool this upsert would leave behind: everyone else's
+        // relays (this device's old rows are gone) plus the new set.
+        let mut pool: BTreeSet<String> = {
+            let mut stmt = tx.prepare("SELECT DISTINCT relay_url FROM subscriptions")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (_, relay_url) in subs {
+            pool.insert(relay_url.clone());
+        }
+        pool.remove(exempt_relay);
+        if pool.len() > max_relays_global {
+            // Dropping the transaction rolls everything back, the
+            // signature claim included.
+            return Err(Error::Capacity(format!(
+                "the service watches at most {max_relays_global} third-party relays and is full"
+            )));
+        }
         for (tag, relay_url) in subs {
             tx.execute(
                 "INSERT OR IGNORE INTO subscriptions (device_id, tag, relay_url, created_at)

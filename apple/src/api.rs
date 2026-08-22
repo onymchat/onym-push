@@ -107,12 +107,6 @@ async fn register(
         if entry.relays.is_empty() {
             return Err(Error::BadRequest(format!("tag {} names no relays", entry.tag)));
         }
-        if entry.relays.len() > state.config.max_relays_per_tag {
-            return Err(Error::Capacity(format!(
-                "at most {} relays per tag",
-                state.config.max_relays_per_tag
-            )));
-        }
         wire_entries.push((entry.tag.clone(), entry.relays.clone()));
         for relay in &entry.relays {
             let normalized = ssrf::normalize_relay_url(relay).map_err(Error::RelayInvalid)?;
@@ -129,6 +123,24 @@ async fn register(
     }
     pairs.sort();
     pairs.dedup();
+    // The per-tag relay cap counts what would actually be watched:
+    // distinct relays per distinct tag over the whole request, after
+    // normalization and dedup. Counting per entry instead would let the
+    // same tag split across entries multiply its relay budget.
+    {
+        let mut relays_per_tag: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for (tag, _) in &pairs {
+            let count = relays_per_tag.entry(tag.as_str()).or_insert(0);
+            *count += 1;
+            if *count > state.config.max_relays_per_tag {
+                return Err(Error::Capacity(format!(
+                    "at most {} relays per tag",
+                    state.config.max_relays_per_tag
+                )));
+            }
+        }
+    }
 
     let apns_token = open_envelope(&state, &request.token_envelope)?;
     let device_token = decode_optional_token(request.device_token.as_deref())?;
@@ -141,55 +153,49 @@ async fn register(
         &digest,
     );
     verify_user_signature(&request.user_key, &signed, &request.signature)?;
-    // Freshness only — the signature is CLAIMED last, just before the
-    // store write, so a transient refusal below (capacity, a relay
+    // Freshness only — the signature is CLAIMED last, inside the store
+    // write's transaction, so a transient refusal (capacity, a relay
     // that briefly fails to resolve, a DeviceCheck hiccup) does not
     // burn it and the client's retry of the identical body can
     // succeed.
     check_session_freshness(&state, &request.timestamp)?;
     validate_device(&state, device_token.as_deref()).await?;
 
-    // Global relay cap: the set this service would watch after the
-    // upsert, minus the always-on default relay.
-    let mut relays_after = state.store.distinct_relays()?;
-    for (_, relay) in &pairs {
-        relays_after.insert(relay.clone());
-    }
-    relays_after.remove(&state.config.default_relay);
-    if relays_after.len() > state.config.max_relays_global {
-        return Err(Error::Capacity(format!(
-            "the service watches at most {} third-party relays and is full",
-            state.config.max_relays_global
-        )));
-    }
-
     // Only relays that pass the public-resolution check are accepted.
     // The watcher re-checks at every connect; this refusal at
     // registration is what gives the client an actionable error. The
-    // default relay is the operator's own and skips the lookup.
+    // default relay is the operator's own and skips the lookup. The
+    // lookups run concurrently — serially, a request full of slow
+    // names could hold the handler for minutes.
     let mut requested_relays: Vec<&String> =
         pairs.iter().map(|(_, relay)| relay).collect();
     requested_relays.sort();
     requested_relays.dedup();
-    for relay in requested_relays {
-        if *relay == state.config.default_relay {
-            continue;
-        }
-        ssrf::resolves_publicly(relay).await.map_err(Error::RelayInvalid)?;
-    }
+    let lookups = requested_relays
+        .into_iter()
+        .filter(|relay| **relay != state.config.default_relay)
+        .map(|relay| ssrf::resolves_publicly(relay));
+    futures_util::future::try_join_all(lookups).await.map_err(Error::RelayInvalid)?;
 
     let device_id = util::sha256_hex(&apns_token);
     let encrypted_token = crypto::encrypt_for_storage(&apns_token, &state.storage_key)
         .map_err(Error::Internal)?;
-    // Everything fallible has passed; taking the signature single-use
-    // is the last step before the write it authorizes.
-    claim_session(&state, &request.signature)?;
+    // Everything fallible has passed. The store claims the signature
+    // single-use, enforces the global relay cap, and writes the
+    // registration in ONE transaction: a concurrent registration
+    // cannot slip the pool past the cap between a check here and the
+    // write, and a capacity rollback un-claims the signature so the
+    // identical retry stays valid.
     let now = OffsetDateTime::now_utc();
     state.store.upsert_registration(
         &device_id,
         &encrypted_token,
         &pairs,
         now.unix_timestamp(),
+        &request.signature,
+        now.unix_timestamp() - state.config.session_max_skew_secs * 2,
+        state.config.max_relays_global,
+        &state.config.default_relay,
     )?;
     state.registrations_changed.notify_waiters();
     tracing::debug!(tags = pairs.len(), "registration upserted");
@@ -300,9 +306,10 @@ fn check_session_freshness(state: &AppState, timestamp: &str) -> Result<(), Erro
     Ok(())
 }
 
-/// Take the signature single-use. Called immediately before the store
-/// write the session authorizes, after every other refusal has had its
-/// chance — a request refused for a transient reason must remain
+/// Take the signature single-use (the unregister path — register
+/// claims inside its store transaction). Called immediately before the
+/// delete the session authorizes, after every other refusal has had
+/// its chance — a request refused for a transient reason must remain
 /// resubmittable as-is.
 fn claim_session(state: &AppState, signature: &str) -> Result<(), Error> {
     let now = OffsetDateTime::now_utc();

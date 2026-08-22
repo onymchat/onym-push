@@ -39,6 +39,13 @@ pub fn normalize_relay_url(raw: &str) -> Result<String, String> {
     if !host.contains('.') {
         return Err(format!("{raw:?}: host must be a fully qualified domain name"));
     }
+    // A trailing dot would technically anchor the name, but accepting
+    // both spellings would store the same relay under two keys, and a
+    // name that is NOT anchored must never be — search-domain expansion
+    // on the resolver could quietly turn it into an internal name.
+    if host.ends_with('.') {
+        return Err(format!("{raw:?}: host must not end with a dot"));
+    }
     if parsed.port().is_some() && parsed.port() != Some(443) {
         return Err(format!("{raw:?}: port must be 443"));
     }
@@ -57,8 +64,15 @@ pub async fn resolves_publicly(normalized: &str) -> Result<Vec<IpAddr>, String> 
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .ok_or_else(|| format!("{normalized:?} is not a normalized relay URL"))?;
-    let addrs: Vec<IpAddr> = tokio::net::lookup_host((host.as_str(), 443))
-        .await
+    // A resolver that hangs must not hang the request handler with it:
+    // an unbounded lookup times out as a failure after five seconds.
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((host.as_str(), 443)),
+    )
+    .await
+    .map_err(|_| format!("{host}: did not resolve within 5s"))?;
+    let addrs: Vec<IpAddr> = lookup
         .map_err(|e| format!("{host}: does not resolve: {e}"))?
         .map(|sa| sa.ip())
         .collect();
@@ -85,7 +99,9 @@ fn is_global(addr: &IpAddr) -> bool {
             !(v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || v4.is_unspecified()
+                // "This network" 0.0.0.0/8 — the whole block, not just
+                // the all-zeros address is_unspecified covers.
+                || octets[0] == 0
                 || v4.is_broadcast()
                 || v4.is_documentation()
                 // Multicast 224.0.0.0/4
@@ -130,6 +146,15 @@ fn is_global(addr: &IpAddr) -> bool {
             if segments[0] == 0x2001 && segments[1] == 0x0000 {
                 return is_global(&embedded(!segments[6], !segments[7]));
             }
+            // Deprecated IPv4-compatible ::a.b.c.d — v4 in the last 32
+            // bits under an all-zero prefix. `::` (unspecified) and
+            // `::1` (loopback) share the prefix and are judged below,
+            // not decomposed.
+            if segments[..6] == [0, 0, 0, 0, 0, 0]
+                && !(segments[6] == 0 && segments[7] <= 1)
+            {
+                return is_global(&embedded(segments[6], segments[7]));
+            }
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 // Multicast ff00::/8
@@ -138,6 +163,10 @@ fn is_global(addr: &IpAddr) -> bool {
                 || (segments[0] & 0xFE00) == 0xFC00
                 // Link-local fe80::/10
                 || (segments[0] & 0xFFC0) == 0xFE80
+                // Site-local fec0::/10 — deprecated (RFC 3879), but
+                // deprecation never stopped an internal network from
+                // still answering on it.
+                || (segments[0] & 0xFFC0) == 0xFEC0
                 // Documentation 2001:db8::/32
                 || (segments[0] == 0x2001 && segments[1] == 0x0DB8))
         }
