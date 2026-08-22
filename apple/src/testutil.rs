@@ -36,6 +36,7 @@ pub(crate) fn test_config() -> Config {
         devicecheck_key_id: None,
         devicecheck_team_id: None,
         devicecheck_environment: Environment::Development,
+        allow_no_devicecheck: false,
         default_relay: "wss://nostr.onym.app".into(),
         max_tags_per_device: 4,
         max_relays_per_tag: 2,
@@ -48,12 +49,19 @@ pub(crate) fn test_config() -> Config {
 }
 
 pub(crate) fn make_state(config: Config) -> Arc<AppState> {
+    make_state_with_device_check(config, None)
+}
+
+pub(crate) fn make_state_with_device_check(
+    config: Config,
+    device_check: Option<crate::devicecheck::DeviceCheck>,
+) -> Arc<AppState> {
     let envelope_secret = StaticSecret::from(ENVELOPE_SECRET);
     let envelope_public = PublicKey::from(&envelope_secret);
     Arc::new(AppState {
         config,
         store: Store::in_memory().unwrap(),
-        device_check: None,
+        device_check,
         envelope_secret,
         envelope_public,
         storage_key: STORAGE_KEY,

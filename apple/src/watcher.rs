@@ -967,7 +967,7 @@ mod tests {
     async fn the_req_carries_kinds_tags_and_a_since_bound() {
         let mut sink = VecSink::default();
         let tags: BTreeSet<String> = ["aa".to_string(), "bb".to_string()].into();
-        send_req(&mut sink, &tags).await.unwrap();
+        send_req(&mut sink, &tags, since_for(None)).await.unwrap();
 
         let sent: Value = serde_json::from_str(&sink.0[0]).unwrap();
         assert_eq!(sent[0], "REQ");
@@ -982,6 +982,20 @@ mod tests {
         assert!(now - since >= 55 && now - since <= 120, "since={since} now={now}");
     }
 
+    /// A reconnect's `since` reaches back to when coverage was lost —
+    /// the backoff must never outrun the replay window — but no
+    /// farther back than the lookback cap.
+    #[test]
+    fn since_covers_the_disconnect_gap_up_to_the_cap() {
+        let now = unix_now();
+        // Live path: one minute back.
+        assert!(now - since_for(None) >= 60 && now - since_for(None) <= 61);
+        // Short gap: reach back to the disconnect.
+        assert_eq!(since_for(Some(now - 300)), now - 300);
+        // A gap longer than the cap is truncated, not replayed.
+        assert!(since_for(Some(now - 100_000)) >= now - MAX_LOOKBACK_SECS - 1);
+    }
+
     fn event(id: &str, tags: &[&str]) -> String {
         let tag_arrays: Vec<Value> =
             tags.iter().map(|t| serde_json::json!(["t", t])).collect();
@@ -994,6 +1008,8 @@ mod tests {
         .to_string()
     }
 
+    const RELAY: &str = "wss://relay.example.com";
+
     #[tokio::test]
     async fn only_watched_tags_dispatch_and_only_once_per_event() {
         let (tx, mut rx) = mpsc::channel(16);
@@ -1003,18 +1019,36 @@ mod tests {
         // A tag outside the filter set must not wake anyone — a relay
         // answering outside its filter doesn't get to use another
         // relay's tags.
-        handle_event(&event("e1", &["zz", "aa"]), &watched, &tx, &seen).await;
-        assert_eq!(rx.recv().await.unwrap(), "aa");
+        handle_event(&event("e1", &["zz", "aa"]), RELAY, &watched, &tx, &seen).await;
+        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string()));
         assert!(rx.try_recv().is_err());
 
-        // The same event id again (mirrored on another relay) is a
+        // The same event id again (a replay on this connection) is a
         // no-op.
-        handle_event(&event("e1", &["aa"]), &watched, &tx, &seen).await;
+        handle_event(&event("e1", &["aa"]), RELAY, &watched, &tx, &seen).await;
         assert!(rx.try_recv().is_err());
 
         // A fresh event dispatches again.
-        handle_event(&event("e2", &["aa"]), &watched, &tx, &seen).await;
-        assert_eq!(rx.recv().await.unwrap(), "aa");
+        handle_event(&event("e2", &["aa"]), RELAY, &watched, &tx, &seen).await;
+        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string()));
+    }
+
+    /// An unmatched event must not consume a dedupe slot: a relay
+    /// streaming harvested event ids with foreign tags cannot inoculate
+    /// this watcher against the real events carrying those ids.
+    #[tokio::test]
+    async fn an_unmatched_event_does_not_consume_a_seen_slot() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let watched: BTreeSet<String> = ["aa".to_string()].into();
+
+        // Same id, no matching tag: ignored AND unremembered.
+        handle_event(&event("e1", &["zz"]), RELAY, &watched, &tx, &seen).await;
+        assert!(rx.try_recv().is_err());
+
+        // The real event with that id still dispatches.
+        handle_event(&event("e1", &["aa"]), RELAY, &watched, &tx, &seen).await;
+        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string()));
     }
 
     #[tokio::test]
@@ -1028,8 +1062,10 @@ mod tests {
             r#"{"not":"an array"}"#,
             "not json",
             r#"["EVENT","push"]"#,
+            // Wrong subscription id: not this watcher's stream.
+            r#"["EVENT","other",{"id":"e9","tags":[["t","aa"]]}]"#,
         ] {
-            handle_event(junk, &watched, &tx, &seen).await;
+            handle_event(junk, RELAY, &watched, &tx, &seen).await;
         }
         assert!(rx.try_recv().is_err());
     }

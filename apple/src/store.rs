@@ -399,8 +399,8 @@ mod tests {
         let map = store.relays_with_tags().unwrap();
         assert_eq!(map.len(), 1);
         assert_eq!(map["wss://r2"].iter().collect::<Vec<_>>(), ["tag-c"]);
-        assert!(store.devices_for_tag("tag-a").unwrap().is_empty());
-        let devices = store.devices_for_tag("tag-c").unwrap();
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap().is_empty());
+        let devices = store.devices_for_tag_on_relay("tag-c", "wss://r2").unwrap();
         assert_eq!(devices, vec![("dev1".to_string(), b"enc2".to_vec())]);
     }
 
@@ -422,7 +422,7 @@ mod tests {
         store.set_last_pushed("dev1", "tag-a", 150).unwrap();
         assert!(store.delete_device("dev1").unwrap());
         assert!(!store.delete_device("dev1").unwrap());
-        assert!(store.devices_for_tag("tag-a").unwrap().is_empty());
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap().is_empty());
         assert_eq!(store.last_pushed_at("dev1", "tag-a").unwrap(), 0);
     }
 
@@ -433,6 +433,24 @@ mod tests {
         store.set_last_pushed("dev1", "tag-a", 150).unwrap();
         store.upsert_registration("dev1", b"enc", &pairs(&[("tag-b", "wss://r1")]), 200).unwrap();
         assert_eq!(store.last_pushed_at("dev1", "tag-a").unwrap(), 0);
+    }
+
+    /// The dispatch lookup answers only devices whose subscription
+    /// names BOTH the tag and the relay the event arrived on.
+    #[test]
+    fn device_lookup_is_scoped_to_the_relay() {
+        let store = Store::in_memory().unwrap();
+        store.upsert_registration("dev1", b"e1", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.upsert_registration("dev2", b"e2", &pairs(&[("tag-a", "wss://r2")]), 100).unwrap();
+        assert_eq!(
+            store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap(),
+            vec![("dev1".to_string(), b"e1".to_vec())]
+        );
+        assert_eq!(
+            store.devices_for_tag_on_relay("tag-a", "wss://r2").unwrap(),
+            vec![("dev2".to_string(), b"e2".to_vec())]
+        );
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r3").unwrap().is_empty());
     }
 
     #[test]
@@ -460,8 +478,8 @@ mod tests {
         // signal the sweep keys on.
         store.upsert_registration("live", b"e2", &pairs(&[("tag-b", "wss://r1")]), 500).unwrap();
         assert_eq!(store.delete_stale(400).unwrap(), 1);
-        assert!(store.devices_for_tag("tag-a").unwrap().is_empty());
-        assert_eq!(store.devices_for_tag("tag-b").unwrap().len(), 1);
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap().is_empty());
+        assert_eq!(store.devices_for_tag_on_relay("tag-b", "wss://r1").unwrap().len(), 1);
     }
 
     #[test]

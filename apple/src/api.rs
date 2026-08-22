@@ -470,13 +470,13 @@ mod tests {
         timestamp: &str,
     ) -> Value {
         let envelope = testutil::seal_envelope(APNS_TOKEN, &state.envelope_public);
-        let wire_pairs: Vec<(String, String)> = subs
+        let wire_entries: Vec<(String, Vec<String>)> = subs
             .iter()
-            .flat_map(|(tag, relays)| {
-                relays.iter().map(move |r| (tag.to_string(), r.to_string()))
+            .map(|(tag, relays)| {
+                (tag.to_string(), relays.iter().map(|r| r.to_string()).collect())
             })
             .collect();
-        let digest = crate::payload::subscriptions_digest(&wire_pairs);
+        let digest = crate::payload::subscriptions_digest(&wire_entries);
         let signed = crate::payload::register(
             None,
             &user.key_reference(),
@@ -535,7 +535,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert!(answer["expiresAt"].is_string());
 
-        let devices = state.store.devices_for_tag(TAG).unwrap();
+        let devices = state.store.devices_for_tag_on_relay(TAG, "wss://nostr.onym.app").unwrap();
         assert_eq!(devices.len(), 1);
         // The stored token is encrypted, not the raw bytes.
         assert_ne!(devices[0].1, APNS_TOKEN);
@@ -609,6 +609,96 @@ mod tests {
         assert_eq!(answer["error"], "capacity");
     }
 
+    /// The cap counts what the device would watch: a tag repeated
+    /// across entries is one tag, not several.
+    #[tokio::test]
+    async fn duplicate_tags_count_once_against_the_cap() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        // Five entries, one distinct tag — under the cap of 4.
+        let subs: Vec<(&str, &[&str])> =
+            (0..5).map(|_| (TAG, ["wss://nostr.onym.app"].as_slice())).collect();
+        let (status, answer) =
+            call(&state, "/v1/register", register_body(&state, &user, &subs)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// A transient refusal must not burn the single-use signature:
+    /// once the cause is gone, resubmitting the IDENTICAL body
+    /// succeeds. Exercised with the global relay cap — the same
+    /// request is refused while another device holds the pool, and
+    /// accepted after that device unregisters.
+    #[tokio::test]
+    async fn a_capacity_refusal_does_not_burn_the_signature() {
+        let mut config = testutil::test_config();
+        config.max_relays_global = 0;
+        let state = testutil::make_state(config);
+        // Another device already watches a third-party relay,
+        // overflowing a zero cap for everyone.
+        state
+            .store
+            .upsert_registration(
+                "other-device",
+                b"enc",
+                &[("00ff00ff00ff00ff".to_string(), "wss://third.example.com".to_string())],
+                100,
+            )
+            .unwrap();
+
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]);
+        let (status, answer) = call(&state, "/v1/register", body.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(answer["error"], "capacity");
+
+        // The other device unregisters; the identical body — same
+        // timestamp, same signature bytes — now succeeds, proving the
+        // refusal claimed nothing.
+        state.store.delete_device("other-device").unwrap();
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// With DeviceCheck configured, a registration without a device
+    /// token is refused — before any call to Apple leaves the process.
+    #[tokio::test]
+    async fn a_missing_device_token_is_refused_when_devicecheck_is_configured() {
+        let mut config = testutil::test_config();
+        config.devicecheck_environment = crate::devicecheck::Environment::Production;
+        // The base URL is never reached: the refusal happens before
+        // any network call when the token is absent.
+        let device_check =
+            crate::devicecheck::DeviceCheck::for_tests("http://unreachable.invalid".into());
+        let state = testutil::make_state_with_device_check(config, Some(device_check));
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]);
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{answer}");
+        assert_eq!(answer["error"], "signature_invalid");
+    }
+
+    /// The two sanctioned ways around the missing-token refusal: the
+    /// development environment (simulators cannot mint a token), and
+    /// the explicit operator opt-out.
+    #[tokio::test]
+    async fn development_env_or_explicit_opt_out_allow_a_missing_token() {
+        for (environment, allow) in [
+            (crate::devicecheck::Environment::Development, false),
+            (crate::devicecheck::Environment::Production, true),
+        ] {
+            let mut config = testutil::test_config();
+            config.devicecheck_environment = environment;
+            config.allow_no_devicecheck = allow;
+            let device_check =
+                crate::devicecheck::DeviceCheck::for_tests("http://unreachable.invalid".into());
+            let state = testutil::make_state_with_device_check(config, Some(device_check));
+            let user = TestUser::new(1);
+            let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]);
+            let (status, answer) = call(&state, "/v1/register", body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+    }
+
     #[tokio::test]
     async fn unregister_deletes_and_is_idempotent() {
         let state = testutil::make_state(testutil::test_config());
@@ -623,7 +713,11 @@ mod tests {
 
         let (status, _) = call(&state, "/v1/unregister", unregister_body(&state, &user, 0)).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(state.store.devices_for_tag(TAG).unwrap().is_empty());
+        assert!(state
+            .store
+            .devices_for_tag_on_relay(TAG, "wss://nostr.onym.app")
+            .unwrap()
+            .is_empty());
 
         // Unregistering again converges rather than erroring. (A
         // distinct timestamp, as any real retry after a beat would

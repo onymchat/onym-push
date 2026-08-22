@@ -131,16 +131,37 @@ mod tests {
     /// it sent, so reordering is a different signature.
     #[test]
     fn digest_is_order_sensitive_and_injective() {
-        let a = ("a1".to_string(), "wss://r1.example".to_string());
-        let b = ("b2".to_string(), "wss://r2.example".to_string());
+        let a = ("a1".to_string(), vec!["wss://r1.example".to_string()]);
+        let b = ("b2".to_string(), vec!["wss://r2.example".to_string()]);
         assert_ne!(
             subscriptions_digest(&[a.clone(), b.clone()]),
             subscriptions_digest(&[b, a])
         );
         assert_ne!(
-            subscriptions_digest(&[("ab".into(), "c".into())]),
-            subscriptions_digest(&[("a".into(), "bc".into())])
+            subscriptions_digest(&[("ab".into(), vec!["c".into()])]),
+            subscriptions_digest(&[("a".into(), vec!["bc".into()])])
         );
+    }
+
+    /// The relay count binds grouping: the same flat (tag, relay)
+    /// sequence split into different entries is a different digest.
+    #[test]
+    fn digest_binds_grouping() {
+        let grouped: [(String, Vec<String>); 1] =
+            [("a1".into(), vec!["wss://r1.example".into(), "wss://r2.example".into()])];
+        let split: [(String, Vec<String>); 2] = [
+            ("a1".into(), vec!["wss://r1.example".into()]),
+            ("a1".into(), vec!["wss://r2.example".into()]),
+        ];
+        assert_ne!(subscriptions_digest(&grouped), subscriptions_digest(&split));
+    }
+
+    /// An entry with an empty relay array still contributes its tag
+    /// and a zero count — it is not invisible to the signature.
+    #[test]
+    fn empty_relay_entry_contributes_bytes() {
+        let with_empty: [(String, Vec<String>); 1] = [("a1".into(), vec![])];
+        assert_ne!(subscriptions_digest(&with_empty), subscriptions_digest(&[]));
     }
 
     /// An absent token must not be interchangeable with an empty one at
@@ -157,12 +178,13 @@ mod tests {
 
     // ─── Cross-implementation fixtures ───────────────────────────────
     //
-    // These hex strings were produced by running the **iOS client's own
-    // `SignedPushSessionPayload`** (Packages/OnymPush) over the inputs
-    // below. They are the only thing standing between this
-    // reimplementation and a silent drift that would reject every real
-    // signature, so regenerate them from Swift — never by hand — if the
-    // client's payload format ever changes.
+    // These hex strings were recomputed with an independent Python
+    // oracle over the inputs below; the iOS client's own
+    // `SignedPushSessionPayload` (Packages/OnymPush) pins the identical
+    // values. They are the only thing standing between this
+    // implementation, the Swift one, and a silent drift that would
+    // reject every real signature — regenerate them from the oracle,
+    // never by hand, if the payload format ever changes.
     //
     //   timestamp "2026-08-22T12:00:00Z", token "device-token",
     //   userKey "onym:key:aabb", apnsToken 0a0b0c0deeff,
@@ -175,19 +197,21 @@ mod tests {
     const TOKEN: &[u8] = b"device-token";
     const APNS_TOKEN: &[u8] = &[0x0a, 0x0b, 0x0c, 0x0d, 0xee, 0xff];
 
-    fn fixture_pairs() -> Vec<(String, String)> {
+    fn fixture_entries() -> Vec<(String, Vec<String>)> {
         vec![
-            ("a1b2c3d4e5f60718".into(), "wss://nostr.onym.app".into()),
-            ("a1b2c3d4e5f60718".into(), "wss://relay.example.com".into()),
-            ("00ff00ff00ff00ff".into(), "wss://nostr.onym.app".into()),
+            (
+                "a1b2c3d4e5f60718".into(),
+                vec!["wss://nostr.onym.app".into(), "wss://relay.example.com".into()],
+            ),
+            ("00ff00ff00ff00ff".into(), vec!["wss://nostr.onym.app".into()]),
         ]
     }
 
     #[test]
     fn subscriptions_digest_matches_the_swift_client() {
         assert_eq!(
-            hex::encode(subscriptions_digest(&fixture_pairs())),
-            "3ae773f8c0e9d6810aadf1564c3c63821a019269b84d50ddccb902878399fc48"
+            hex::encode(subscriptions_digest(&fixture_entries())),
+            "058ea2fe4226d7fb35a804975feb9961e1800113e70fd39a7dd61647cbdd92b5"
         );
     }
 
@@ -195,9 +219,9 @@ mod tests {
     fn register_matches_the_swift_client_byte_for_byte() {
         let expected = "000000156f6e796d2d707573682d72656769737465722d76310000000c646576696365\
 2d746f6b656e0000000d6f6e796d3a6b65793a6161626200000014323032362d30382d\
-32325431323a30303a30305a000000060a0b0c0deeff000000203ae773f8c0e9d68\
-10aadf1564c3c63821a019269b84d50ddccb902878399fc48";
-        let digest = subscriptions_digest(&fixture_pairs());
+32325431323a30303a30305a000000060a0b0c0deeff00000020058ea2fe4226d7fb35\
+a804975feb9961e1800113e70fd39a7dd61647cbdd92b5";
+        let digest = subscriptions_digest(&fixture_entries());
         assert_eq!(
             hex::encode(register(Some(TOKEN), USER_KEY, TS, APNS_TOKEN, &digest)),
             expected.replace('\n', "")
@@ -209,9 +233,9 @@ mod tests {
     fn register_without_token_matches_the_swift_client() {
         let expected = "000000156f6e796d2d707573682d72656769737465722d7631000000000000000d6f6e\
 796d3a6b65793a6161626200000014323032362d30382d32325431323a30303a30305a\
-000000060a0b0c0deeff000000203ae773f8c0e9d6810aadf1564c3c63821a019269b8\
-4d50ddccb902878399fc48";
-        let digest = subscriptions_digest(&fixture_pairs());
+000000060a0b0c0deeff00000020058ea2fe4226d7fb35a804975feb9961e1800113e7\
+0fd39a7dd61647cbdd92b5";
+        let digest = subscriptions_digest(&fixture_entries());
         assert_eq!(
             hex::encode(register(None, USER_KEY, TS, APNS_TOKEN, &digest)),
             expected.replace('\n', "")

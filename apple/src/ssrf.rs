@@ -251,9 +251,15 @@ mod tests {
             "100.64.0.1",      // CGNAT
             "198.18.0.1",      // benchmarking
             "0.0.0.0",
+            "224.0.0.251",   // v4 multicast (mDNS)
+            "239.255.255.250",
+            "240.0.0.1",     // reserved
+            "255.255.255.255",
+            "192.0.0.8",     // IETF protocol assignments
             "::1",
             "fc00::1",   // ULA
             "fe80::1",   // link-local
+            "ff02::1",   // v6 multicast
             "2001:db8::1",
             "::ffff:10.0.0.1", // v4-mapped private
         ] {
@@ -264,5 +270,26 @@ mod tests {
             let addr: IpAddr = public.parse().unwrap();
             assert!(is_global(&addr), "{public}");
         }
+    }
+
+    /// Transition-mechanism addresses are judged by the IPv4 they
+    /// embed: a private v4 wrapped in a global-looking v6 prefix must
+    /// not slip past the check.
+    #[test]
+    fn embedded_ipv4_is_decomposed_and_judged() {
+        // NAT64 64:ff9b::/96 — v4 in the last 32 bits.
+        assert!(!is_global(&"64:ff9b::10.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_global(&"64:ff9b::7f00:1".parse::<IpAddr>().unwrap())); // 127.0.0.1
+        assert!(is_global(&"64:ff9b::1.1.1.1".parse::<IpAddr>().unwrap()));
+        // 6to4 2002::/16 — v4 in segments 1-2. 10.0.0.1 = 0a00:0001.
+        assert!(!is_global(&"2002:a00:1::".parse::<IpAddr>().unwrap()));
+        assert!(is_global(&"2002:101:101::".parse::<IpAddr>().unwrap())); // 1.1.1.1
+        // Teredo 2001::/32 — client v4 XORed with ffff:ffff in the
+        // last 32 bits. 10.0.0.1 ^ ffffffff = f5ff:fffe.
+        assert!(!is_global(&"2001:0:1234:5678::f5ff:fffe".parse::<IpAddr>().unwrap()));
+        assert!(is_global(&"2001:0:1234:5678::fefe:fefe".parse::<IpAddr>().unwrap())); // 1.1.1.1
+        // Teredo (2001:0000) is distinguished from the neighbouring
+        // documentation range (2001:0db8), which stays non-global.
+        assert!(!is_global(&"2001:db8::f5ff:fffe".parse::<IpAddr>().unwrap()));
     }
 }
