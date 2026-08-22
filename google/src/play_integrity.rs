@@ -60,7 +60,18 @@ pub struct DecodedVerdict {
     #[serde(default)]
     pub app_integrity: AppIntegrity,
     #[serde(default)]
+    pub device_integrity: DeviceIntegrity,
+    #[serde(default)]
     pub account_details: AccountDetails,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceIntegrity {
+    /// Google's device verdict labels. The classifier requires
+    /// `MEETS_DEVICE_INTEGRITY`; stronger labels may accompany it.
+    #[serde(default)]
+    pub device_recognition_verdict: Vec<String>,
 }
 
 fn flexible_millis<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>

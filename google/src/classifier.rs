@@ -1,14 +1,14 @@
 //! The prerequisite classifier, slimmed from the moderation backend's
-//! to what a push registration needs: four conditions that together
-//! say "the genuine, Play-installed, licensed app minted this token
-//! for exactly this request, just now". Failure of any one refuses the
-//! registration.
+//! to what a push registration needs: five conditions that together
+//! say "the genuine, Play-installed, licensed app on a genuine device
+//! minted this token for exactly this request, just now". Failure of
+//! any one refuses the registration.
 //!
-//! Deliberately absent: `deviceRecall` (this service reads no device
-//! marks and writes none) and `MEETS_DEVICE_INTEGRITY` (a push wake is
-//! not a moderation gate; the freshness + package + certificate +
-//! license prerequisites are what bound registration abuse to real
-//! installs of the real app).
+//! Deliberately absent: `deviceRecall` only — this service reads no
+//! device marks and writes none. `MEETS_DEVICE_INTEGRITY` IS required:
+//! device integrity is the genuineness signal registration
+//! abuse-resistance rests on; without it an emulator farm passes every
+//! app-level check.
 
 use crate::play_integrity::DecodedVerdict;
 
@@ -33,6 +33,9 @@ pub enum ClassifierFailure {
     CertDigestMismatch,
     /// `appLicensingVerdict` is not `LICENSED`.
     NotLicensed,
+    /// `deviceRecognitionVerdict` does not contain
+    /// `MEETS_DEVICE_INTEGRITY`.
+    DeviceIntegrityNotMet,
 }
 
 impl ClassifierFailure {
@@ -44,6 +47,7 @@ impl ClassifierFailure {
             ClassifierFailure::AppNotPlayRecognized => "app not PLAY_RECOGNIZED",
             ClassifierFailure::CertDigestMismatch => "signing certificate digest mismatch",
             ClassifierFailure::NotLicensed => "account not LICENSED",
+            ClassifierFailure::DeviceIntegrityNotMet => "device integrity not met",
         }
     }
 }
@@ -62,7 +66,7 @@ pub struct Expected<'a> {
     pub max_age_millis: i64,
 }
 
-/// Run the four prerequisites in order.
+/// Run the five prerequisites in order.
 pub fn classify(decoded: &DecodedVerdict, expected: &Expected) -> Result<(), ClassifierFailure> {
     // 1. Fresh, matching requestDetails — package, hash, timestamp.
     let details = &decoded.request_details;
@@ -99,6 +103,17 @@ pub fn classify(decoded: &DecodedVerdict, expected: &Expected) -> Result<(), Cla
     // 4. LICENSED.
     if decoded.account_details.app_licensing_verdict.as_deref() != Some("LICENSED") {
         return Err(ClassifierFailure::NotLicensed);
+    }
+
+    // 5. A genuine device. Without this, every app-level check above
+    // can be satisfied by an emulator farm.
+    if !decoded
+        .device_integrity
+        .device_recognition_verdict
+        .iter()
+        .any(|verdict| verdict == "MEETS_DEVICE_INTEGRITY")
+    {
+        return Err(ClassifierFailure::DeviceIntegrityNotMet);
     }
 
     Ok(())
