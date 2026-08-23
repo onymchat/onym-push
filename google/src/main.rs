@@ -103,6 +103,17 @@ async fn main() {
         );
         None
     };
+    // Google has no development carve-out (emulators with Play services
+    // can mint a token), so the one way attestation goes optional while
+    // credentials are configured is the explicit opt-out — which must
+    // not be silent at boot, mirroring the Apple service's warning for
+    // its development-mode escape.
+    if play.is_some() && config.allow_no_integrity {
+        tracing::warn!(
+            "PUSH_ALLOW_NO_INTEGRITY is set — device attestation is effectively \
+             optional: registrations without an integrityToken are accepted."
+        );
+    }
 
     let fcm_client = match fcm::FcmClient::new(&config) {
         Ok(Some(client)) => Some(client),

@@ -56,6 +56,18 @@ pub fn normalize_relay_url(raw: &str) -> Result<String, String> {
     Ok(format!("wss://{host}{path}"))
 }
 
+/// The host of a URL [`normalize_relay_url`] produced. Capacity
+/// accounting counts relays by HOST, not by full URL: paths are
+/// genuinely different WebSocket endpoints to dial (subscriptions and
+/// the watcher keep the full URL), but for the caps `wss://a.com/1`
+/// through `wss://a.com/50` are one host's worth of pool, not fifty —
+/// counting URLs would let a single host amplify itself across the
+/// whole global budget.
+pub fn relay_host(normalized: &str) -> &str {
+    let rest = normalized.strip_prefix("wss://").unwrap_or(normalized);
+    rest.split('/').next().unwrap_or(rest)
+}
+
 /// Resolve the URL's host and require every answer to be globally
 /// routable. Returns the resolved addresses so a connect path can dial
 /// exactly what was vetted.
@@ -173,3 +185,17 @@ fn is_global(addr: &IpAddr) -> bool {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_host_strips_scheme_and_path() {
+        assert_eq!(relay_host("wss://relay.example.com"), "relay.example.com");
+        assert_eq!(relay_host("wss://relay.example.com/sub/path"), "relay.example.com");
+        assert_eq!(
+            relay_host(&normalize_relay_url("wss://Relay.Example.com/inbox/").unwrap()),
+            "relay.example.com"
+        );
+    }
+}

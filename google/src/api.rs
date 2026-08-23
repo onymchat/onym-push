@@ -212,11 +212,17 @@ async fn register(
     let mut wire_entries: Vec<(String, Vec<String>)> = Vec::new();
     let mut pairs: Vec<(String, String)> = Vec::new();
     let mut distinct_tags = std::collections::BTreeSet::new();
-    for entry in &request.subscriptions {
+    for (index, entry) in request.subscriptions.iter().enumerate() {
         validate_tag(&entry.tag)?;
         distinct_tags.insert(entry.tag.as_str());
         if entry.relays.is_empty() {
-            return Err(Error::BadRequest(format!("tag {} names no relays", entry.tag)));
+            // The index, not the tag: the index is what the client
+            // needs to find the broken entry, and error bodies should
+            // not echo valid inbox tags back where a proxy or client
+            // log might keep them.
+            return Err(Error::BadRequest(format!(
+                "subscription entry {index} names no relays"
+            )));
         }
         wire_entries.push((entry.tag.clone(), entry.relays.clone()));
         for relay in &entry.relays {
@@ -309,6 +315,7 @@ async fn register(
         &request.challenge,
         "register",
         now.unix_timestamp() - state.config.challenge_ttl_secs,
+        state.config.max_relays_per_device,
         state.config.max_relays_global,
         &state.config.default_relay,
     )?;

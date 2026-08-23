@@ -192,13 +192,19 @@ impl Store {
     /// changes are all this one idempotent call. An empty `subs` keeps
     /// the device row (push stays enabled) with nothing watched.
     ///
-    /// The global relay cap is enforced HERE, inside the transaction —
-    /// a check outside it would race a concurrent registration into the
-    /// pool. The count is taken after this device's own rows are
-    /// deleted, so a rotation {A,B}→{C,D} near capacity is measured
-    /// against the pool it would actually leave behind, not charged for
-    /// relays it is giving up. `exempt_relay` (the operator's default
-    /// relay, normalized) never counts.
+    /// The relay caps are enforced HERE, inside the transaction — a
+    /// check outside it would race a concurrent registration into the
+    /// pool. Both the global cap and the per-device cap count distinct
+    /// relay HOSTS, not URLs: subscriptions keep the full normalized
+    /// URL (different paths are genuinely different WebSocket endpoints
+    /// to dial), but fifty paths on one host are one host's worth of
+    /// pool — URL-counting would let a single host amplify itself
+    /// across the whole budget. The global count is taken after this
+    /// device's own rows are deleted, so a rotation {A,B}→{C,D} near
+    /// capacity is measured against the pool it would actually leave
+    /// behind, not charged for relays it is giving up. The HOST of
+    /// `exempt_relay` (the operator's default relay, normalized) never
+    /// counts toward either cap.
     ///
     /// The single-use session claim — signature AND challenge — also
     /// happens in this transaction: a capacity rollback un-claims both,
@@ -215,9 +221,21 @@ impl Store {
         challenge: &str,
         challenge_purpose: &str,
         challenge_issued_after: i64,
+        max_relays_per_device: usize,
         max_relays_global: usize,
         exempt_relay: &str,
     ) -> Result<(), Error> {
+        let exempt_host = crate::ssrf::relay_host(exempt_relay).to_string();
+        // This device's own ask, by host, before touching the pool:
+        // refusing it early keeps the message specific to the device.
+        let mut device_hosts: BTreeSet<&str> =
+            subs.iter().map(|(_, relay_url)| crate::ssrf::relay_host(relay_url)).collect();
+        device_hosts.remove(exempt_host.as_str());
+        if device_hosts.len() > max_relays_per_device {
+            return Err(Error::Capacity(format!(
+                "at most {max_relays_per_device} distinct third-party relay hosts per device"
+            )));
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         Self::claim_session_in_tx(
@@ -238,22 +256,24 @@ impl Store {
             params![device_id, encrypted_token, now],
         )?;
         tx.execute("DELETE FROM subscriptions WHERE device_id = ?1", params![device_id])?;
-        // The pool this upsert would leave behind: everyone else's
-        // relays (this device's old rows are gone) plus the new set.
+        // The pool this upsert would leave behind, by HOST: everyone
+        // else's relays (this device's old rows are gone) plus the new
+        // set.
         let mut pool: BTreeSet<String> = {
             let mut stmt = tx.prepare("SELECT DISTINCT relay_url FROM subscriptions")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<Result<_, _>>()?
+            rows.map(|row| row.map(|url| crate::ssrf::relay_host(&url).to_string()))
+                .collect::<Result<_, _>>()?
         };
         for (_, relay_url) in subs {
-            pool.insert(relay_url.clone());
+            pool.insert(crate::ssrf::relay_host(relay_url).to_string());
         }
-        pool.remove(exempt_relay);
+        pool.remove(exempt_host.as_str());
         if pool.len() > max_relays_global {
             // Dropping the transaction rolls everything back, the
             // signature and challenge claims included.
             return Err(Error::Capacity(format!(
-                "the service watches at most {max_relays_global} third-party relays and is full"
+                "the service watches at most {max_relays_global} third-party relay hosts and is full"
             )));
         }
         for (tag, relay_url) in subs {
