@@ -93,8 +93,9 @@ Data-only and content-free: `{"data":{"wake":"1"}}` with
 `collapse_key`. The client renders locally from its own relay
 subscription; nothing else is handed to Google. A 404 or an
 `UNREGISTERED`/`NOT_FOUND` error body deletes the registration; 429
-and 5xx earn one jittered retry; 401/403 discard the cached OAuth
-bearer before the retry.
+and 5xx earn one jittered retry, deferred further when the response
+carries a Retry-After (seconds form, capped at five minutes); 401/403
+discard the cached OAuth bearer before the retry.
 
 ## Configuration
 

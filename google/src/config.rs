@@ -77,9 +77,11 @@ pub struct Config {
     pub max_relays_per_host: usize,
     pub max_relays_global: usize,
 
-    /// Floor between two pushes to the same (device, tag), seconds.
-    /// Collapse below this floor is what denies the operator (and
-    /// Google) per-message resolution.
+    /// Floor between two push attempts to the same (device, tag),
+    /// seconds. Collapse below this floor bounds per-conversation
+    /// timing resolution at normal cadence; messages spaced wider than
+    /// the floor still each earn a (jittered) push, which is why the
+    /// default is 30 rather than a token few seconds.
     pub min_interval_secs: u64,
     /// Upper bound of the uniform random delay before each push,
     /// seconds. Jitter is the defense against inferring co-membership
@@ -166,7 +168,7 @@ impl Config {
             max_relays_per_device,
             max_relays_per_host,
             max_relays_global,
-            min_interval_secs: parse_or("PUSH_MIN_INTERVAL_SECS", 5)?,
+            min_interval_secs: parse_or("PUSH_MIN_INTERVAL_SECS", 30)?,
             jitter_max_secs: parse_or("PUSH_JITTER_MAX_SECS", 15)?,
             stale_days: parse_or("PUSH_STALE_DAYS", 60)?,
             session_max_skew_secs: parse_or("PUSH_SESSION_MAX_SKEW_SECS", 300)?,
@@ -231,8 +233,8 @@ Optional:
   PUSH_MAX_RELAYS_GLOBAL        Distinct third-party relay URLs watched at
                                 once (default: 50). One WebSocket per URL, so
                                 this is the outbound socket bound.
-  PUSH_MIN_INTERVAL_SECS        Floor between pushes to one (device, tag)
-                                (default: 5)
+  PUSH_MIN_INTERVAL_SECS        Floor between push attempts to one (device, tag)
+                                (default: 30)
   PUSH_JITTER_MAX_SECS          Random delay bound before each push (default: 15)
   PUSH_STALE_DAYS               Drop registrations not refreshed for this many
                                 days (default: 60)

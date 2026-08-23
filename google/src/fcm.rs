@@ -19,8 +19,10 @@ pub enum PushResult {
     Gone,
     /// A transient refusal (throttling, service unavailable, a bearer
     /// Google no longer honors): worth one short-delay retry, never a
-    /// tight loop.
-    Retry(String),
+    /// tight loop. Carries the server's Retry-After as a duration when
+    /// it sent one in seconds form — the scheduler honors it as a
+    /// lower bound on the retry delay.
+    Retry(String, Option<std::time::Duration>),
     Error(String),
 }
 
@@ -94,6 +96,12 @@ impl FcmClient {
         if status == 200 {
             return PushResult::Success;
         }
+        let retry_after = parse_retry_after(
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+        );
         let body = response.text().await.unwrap_or_default();
         if status_invalidates_bearer(status) {
             // 401/403: without this, the bad cached bearer would be
@@ -104,8 +112,18 @@ impl FcmClient {
             // does not run one token exchange per failing push.
             self.auth.invalidate().await;
         }
-        classify_response(status, &body)
+        classify_response(status, &body, retry_after)
     }
+}
+
+/// Parse a Retry-After header in its delta-seconds form. The http-date
+/// form — and any other unparseable value — is treated as absent
+/// rather than guessed at: the retry then runs on the normal
+/// floor-and-jitter schedule, which is always a safe answer. A free
+/// function so the parsing is testable without a network. FCM 429s
+/// carry this header, and the scheduler honors it as a lower bound.
+pub fn parse_retry_after(value: Option<&str>) -> Option<std::time::Duration> {
+    value?.trim().parse::<u64>().ok().map(std::time::Duration::from_secs)
 }
 
 /// Whether an FCM status means the cached OAuth bearer is bad and must
@@ -121,7 +139,11 @@ pub fn status_invalidates_bearer(status: u16) -> bool {
 /// `UNREGISTERED`, or whose status is `NOT_FOUND` — with a raw
 /// substring fallback for bodies that fail to parse as the documented
 /// shape.
-pub fn classify_response(status: u16, body: &str) -> PushResult {
+pub fn classify_response(
+    status: u16,
+    body: &str,
+    retry_after: Option<std::time::Duration>,
+) -> PushResult {
     if status == 200 {
         return PushResult::Success;
     }
@@ -129,12 +151,13 @@ pub fn classify_response(status: u16, body: &str) -> PushResult {
         return PushResult::Gone;
     }
     if status_invalidates_bearer(status) {
-        return PushResult::Retry(format!(
-            "FCM {status} (bearer rejected; cache discarded): {body}"
-        ));
+        return PushResult::Retry(
+            format!("FCM {status} (bearer rejected; cache discarded): {body}"),
+            retry_after,
+        );
     }
     if status == 429 || (500..=599).contains(&status) {
-        return PushResult::Retry(format!("FCM {status}: {body}"));
+        return PushResult::Retry(format!("FCM {status}: {body}"), retry_after);
     }
     PushResult::Error(format!("FCM {status}: {body}"))
 }

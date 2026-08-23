@@ -5,8 +5,12 @@
 //! not an optimization:
 //!
 //! - **Collapse**: at most one pending push per (device, tag), with a
-//!   floor of `PUSH_MIN_INTERVAL_SECS` between sends. The operator and
-//!   Google never get per-message resolution on a conversation.
+//!   floor of `PUSH_MIN_INTERVAL_SECS` between send attempts. Honest
+//!   about what that buys: the floor bounds how finely per-conversation
+//!   activity resolves at normal cadence — bursts inside the floor are
+//!   one push. It does NOT hide the timing of messages spaced wider
+//!   than the floor; each of those is its own (jittered) push. That is
+//!   why the default floor is 30s rather than a token few seconds.
 //! - **Jitter**: each push fires after an independent uniform random
 //!   delay up to `PUSH_JITTER_MAX_SECS`. Two members of one group are
 //!   woken up to twice that apart, which is what blurs co-membership
@@ -194,15 +198,24 @@ impl<S: WakeSink> Dispatcher<S> {
         pending: &mut HashSet<(String, String)>,
     ) {
         let push = completed.push;
-        match completed.result {
-            PushResult::Success => {
-                let now = time::OffsetDateTime::now_utc().unix_timestamp();
-                if let Err(e) =
-                    blocking(|| self.state.store.set_last_pushed(&push.device_id, &push.tag, now))
-                {
-                    tracing::warn!(error = %e, "push bookkeeping failed");
-                }
+        // Every outcome that reached the provider stamps the attempt
+        // time — set_last_pushed records the last ATTEMPT, not the
+        // last success. A token FCM refuses without naming it dead
+        // (a plain 400 INVALID_ARGUMENT, say) must not sit at floor
+        // zero forever and earn one outbound request per relay event;
+        // the floor meters
+        // attempts. Gone skips the stamp only because the registration
+        // is deleted just below.
+        if !matches!(completed.result, PushResult::Gone) {
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            if let Err(e) =
+                blocking(|| self.state.store.set_last_pushed(&push.device_id, &push.tag, now))
+            {
+                tracing::warn!(error = %e, "push bookkeeping failed");
             }
+        }
+        match completed.result {
+            PushResult::Success => {}
             PushResult::Gone => {
                 // The token is dead at Google; the registration is dead
                 // weight here. Delete and let the pool shrink.
@@ -212,18 +225,19 @@ impl<S: WakeSink> Dispatcher<S> {
                     Err(e) => tracing::warn!(error = %e, "gone-device delete failed"),
                 }
             }
-            PushResult::Retry(e) if !push.is_retry => {
+            PushResult::Retry(e, retry_after) if !push.is_retry => {
                 tracing::warn!(error = %e, "push deferred for one retry");
                 self.enqueue_device(
                     push.device_id,
                     push.tag,
                     push.relay_url,
                     true,
+                    retry_after,
                     queue,
                     pending,
                 );
             }
-            PushResult::Retry(e) => {
+            PushResult::Retry(e, _) => {
                 tracing::warn!(error = %e, "push failed on its retry");
             }
             PushResult::Error(e) => {
@@ -253,6 +267,7 @@ impl<S: WakeSink> Dispatcher<S> {
                 tag.to_string(),
                 relay_url.to_string(),
                 false,
+                None,
                 queue,
                 pending,
             );
@@ -260,14 +275,17 @@ impl<S: WakeSink> Dispatcher<S> {
     }
 
     /// Schedule one (device, tag) wake: min-interval floor from the
-    /// store, plus a fresh uniform jitter. The single scheduling path
-    /// for fresh events and retries alike.
+    /// store, plus a fresh uniform jitter — and, for a retry, no
+    /// earlier than the provider's Retry-After. The single scheduling
+    /// path for fresh events and retries alike.
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_device(
         &self,
         device_id: String,
         tag: String,
         relay_url: String,
         is_retry: bool,
+        retry_after: Option<Duration>,
         queue: &mut DelayQueue<PendingPush>,
         pending: &mut HashSet<(String, String)>,
     ) {
@@ -280,9 +298,9 @@ impl<S: WakeSink> Dispatcher<S> {
         let mut last =
             blocking(|| self.state.store.last_pushed_at(&device_id, &tag)).unwrap_or(0);
         if is_retry {
-            // A failed attempt sets no last_pushed_at, but the retry
-            // must still respect the floor measured from the attempt —
-            // a refusal must not buy a device a faster second knock.
+            // settle() stamped the failed attempt already; this max is
+            // belt-and-braces against that write having failed — a
+            // refusal must never buy a device a faster second knock.
             last = last.max(now);
         }
         let floor = (last + self.state.config.min_interval_secs as i64 - now).max(0) as u64;
@@ -290,7 +308,7 @@ impl<S: WakeSink> Dispatcher<S> {
         pending.insert(key);
         queue.insert(
             PendingPush { device_id, tag, relay_url, is_retry },
-            Duration::from_secs(floor + jitter),
+            retry_delay(Duration::from_secs(floor + jitter), retry_after),
         );
     }
 
@@ -373,6 +391,22 @@ fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Cap on how long a provider's Retry-After may defer the one retry:
+/// past five minutes the wake is stale anyway (the push itself expires
+/// at ten), and an hour-long header must not park a (device, tag) key.
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(300);
+
+/// The delay for a scheduled push: the provider's Retry-After (capped)
+/// may only LENGTHEN the normal floor-plus-jitter, never shorten it —
+/// the floor is privacy, not politeness, and a small Retry-After must
+/// not override it.
+fn retry_delay(floor_and_jitter: Duration, retry_after: Option<Duration>) -> Duration {
+    match retry_after {
+        Some(after) => floor_and_jitter.max(after.min(RETRY_AFTER_CAP)),
+        None => floor_and_jitter,
+    }
 }
 
 /// The coarse epoch mixed into collapse-key derivation: a day counter.

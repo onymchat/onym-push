@@ -415,6 +415,15 @@ impl Store {
     }
 
     // ─── Push bookkeeping ────────────────────────────────────────────
+    //
+    // Naming note: `last_pushed_at` (column and methods) records the
+    // last push ATTEMPT that reached the provider — success, refusal,
+    // or error alike — not the last delivered push. The min-interval
+    // floor meters attempts: a token the provider keeps refusing
+    // without naming it dead must not sit at floor zero and earn one outbound
+    // request per relay event. (The column name predates that
+    // semantic; renaming it would ripple through the schema created on
+    // the registration branch, so the comment carries the truth.)
 
     pub fn last_pushed_at(&self, device_id: &str, tag: &str) -> Result<i64, Error> {
         let conn = self.conn.lock().unwrap();

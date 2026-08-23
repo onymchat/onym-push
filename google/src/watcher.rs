@@ -13,8 +13,11 @@
 //!   watcher must not turn a reconnect's replay into a push storm. The
 //!   residual: an outage longer than the 10-minute cap drops events
 //!   older than the cap, silently.
-//! - Event ids are deduplicated per relay connection, so a relay
-//!   replaying an event does not re-wake devices. Deduplication is NOT
+//! - Event ids are deduplicated per relay task — the LRU lives for the
+//!   task, surviving reconnects, which is strictly better than
+//!   per-connection: a reconnect's lookback replay re-delivers events
+//!   the previous connection already dispatched, and a per-connection
+//!   LRU would wake every device again. Deduplication is NOT
 //!   shared across relays: dispatch is scoped to (tag, relay), and a
 //!   shared LRU would let one relay's copy of a mirrored event
 //!   suppress the wake owed to devices subscribed on another. The
@@ -41,7 +44,16 @@ use crate::ssrf;
 
 /// Nostr kinds carrying sealed inbox envelopes: current and legacy.
 const INBOX_KINDS: [u32; 2] = [34113, 24113];
-const SUBSCRIPTION_ID: &str = "push";
+/// Subscription ids are "push-0", "push-1", … — one per REQ chunk.
+const SUBSCRIPTION_PREFIX: &str = "push-";
+/// Tags per REQ filter. One filter carrying every tag registered for
+/// the relay can exceed real relays' filter limits — implementations
+/// cap the JSON size of a filter and the length of a `#t` list, and
+/// some truncate silently instead of refusing — so the union is
+/// chunked across several subscriptions. Twenty 16-hex-char tags is
+/// ~400 bytes of tag data per filter, comfortably inside the limits
+/// observed in the wild, while keeping the REQ count small.
+const REQ_TAG_CHUNK: usize = 20;
 /// Reconnect lookback cap: how far back `since` may reach after a
 /// disconnect. Gaps longer than this are dropped rather than replayed
 /// as a push storm.
@@ -52,6 +64,14 @@ const PING_INTERVAL_SECS: u64 = 30;
 const READ_TIMEOUT_SECS: u64 = 90;
 /// Bound on each dial step (TCP connect, TLS + WebSocket handshake).
 const CONNECT_TIMEOUT_SECS: u64 = 15;
+/// Bound on every socket send. A sink send is feed-plus-flush, and the
+/// flush parks forever when the peer stops reading TCP — wedging the
+/// whole select! loop inside whichever arm sent, where the read
+/// timeout can never fire and the pool's is_finished() health check
+/// still sees a live task. On elapse the session is torn down through
+/// the normal reconnect path, counting as a failed session for the
+/// survival-gated backoff.
+const SEND_TIMEOUT_SECS: u64 = 10;
 /// A session must survive this long before its backoff resets: a
 /// relay that completes the handshake and then immediately closes
 /// must keep escalating, or the accept-then-close pattern becomes a
@@ -79,8 +99,9 @@ struct RelayHandle {
     task: tokio::task::JoinHandle<()>,
 }
 
-/// Per-relay event-id LRU: a relay replaying (or re-sending) an event
-/// wakes nobody twice from this connection.
+/// Per-relay-task event-id LRU: a relay replaying (or re-sending) an
+/// event wakes nobody twice, across reconnects included — the LRU is
+/// created once per task, not per connection.
 #[derive(Default)]
 struct SeenEvents {
     order: VecDeque<String>,
@@ -235,13 +256,19 @@ async fn run_relay(
                 Ok(Err(e)) => {
                     tracing::debug!(error = %e, "relay connect failed");
                     coverage_lost_at.get_or_insert_with(unix_now);
-                    backoff_secs = sleep_backoff(backoff_secs).await;
+                    let Some(next) = sleep_backoff(backoff_secs, &mut filters).await else {
+                        return;
+                    };
+                    backoff_secs = next;
                     continue;
                 }
                 Err(_) => {
                     tracing::debug!("relay connect timed out");
                     coverage_lost_at.get_or_insert_with(unix_now);
-                    backoff_secs = sleep_backoff(backoff_secs).await;
+                    let Some(next) = sleep_backoff(backoff_secs, &mut filters).await else {
+                        return;
+                    };
+                    backoff_secs = next;
                     continue;
                 }
             }
@@ -254,7 +281,10 @@ async fn run_relay(
                     // the default level like tags do.
                     tracing::debug!(error = %e, "relay failed the connect-time address check");
                     coverage_lost_at.get_or_insert_with(unix_now);
-                    backoff_secs = sleep_backoff(backoff_secs).await;
+                    let Some(next) = sleep_backoff(backoff_secs, &mut filters).await else {
+                        return;
+                    };
+                    backoff_secs = next;
                     continue;
                 }
             };
@@ -263,7 +293,10 @@ async fn run_relay(
                 Err(e) => {
                     tracing::debug!(error = %e, "relay connect failed");
                     coverage_lost_at.get_or_insert_with(unix_now);
-                    backoff_secs = sleep_backoff(backoff_secs).await;
+                    let Some(next) = sleep_backoff(backoff_secs, &mut filters).await else {
+                        return;
+                    };
+                    backoff_secs = next;
                     continue;
                 }
             }
@@ -276,36 +309,59 @@ async fn run_relay(
         let (mut sink, mut stream) = ws.split();
 
         let mut tags = filters.borrow().clone();
-        if send_req(&mut sink, &tags, since_for(coverage_lost_at)).await.is_err() {
-            coverage_lost_at.get_or_insert_with(unix_now);
-            backoff_secs = sleep_backoff(backoff_secs).await;
-            continue;
-        }
-        // The REQ above reaches back over the gap; coverage is live.
+        let mut open_subs =
+            match send_reqs(&mut sink, &tags, since_for(coverage_lost_at)).await {
+                Ok(count) => count,
+                Err(()) => {
+                    coverage_lost_at.get_or_insert_with(unix_now);
+                    let Some(next) = sleep_backoff(backoff_secs, &mut filters).await else {
+                        return;
+                    };
+                    backoff_secs = next;
+                    continue;
+                }
+            };
+        // The REQs above reach back over the gap; coverage is live.
         coverage_lost_at = None;
-        tracing::debug!(tags = tags.len(), "relay subscribed");
+        tracing::debug!(tags = tags.len(), subscriptions = open_subs, "relay subscribed");
 
         let mut ping = tokio::time::interval(Duration::from_secs(PING_INTERVAL_SECS));
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_received = Instant::now();
+        // Every subscription generation must be confirmed: a relay
+        // that never answers our REQs with EOSE is not serving us,
+        // however chatty it is otherwise. Tracked per generation — the
+        // refresh path re-arms the expectation.
+        let mut eose_pending: HashSet<usize> = (0..open_subs).collect();
+        let mut reqs_sent_at = Instant::now();
 
         loop {
             tokio::select! {
                 message = stream.next() => {
-                    // Liveness credit only for frames the relay got
-                    // right: parsed protocol text, and protocol-level
-                    // ping/pong. A relay emitting garbage must not
+                    // Liveness credit only for frames that prove the
+                    // relay is doing its job: EVENTs on our
+                    // subscriptions that parse, EOSE confirmations,
+                    // and protocol-level ping/pong (a pong proves the
+                    // peer's control plane). NOTICE spam and other
+                    // well-formed junk earn nothing — a relay must not
                     // satisfy the read timeout forever on the strength
-                    // of the garbage arriving.
+                    // of garbage arriving.
                     match message {
                         Some(Ok(Message::Text(text))) => {
-                            if handle_event(&text, &url, &tags, &dispatch_tx, &seen, &mut dropped_wakes) {
-                                last_received = Instant::now();
+                            match handle_event(&text, &url, &tags, open_subs, &dispatch_tx, &seen, &mut dropped_wakes) {
+                                FrameCredit::Event => last_received = Instant::now(),
+                                FrameCredit::Eose(index) => {
+                                    last_received = Instant::now();
+                                    eose_pending.remove(&index);
+                                }
+                                FrameCredit::None => {}
                             }
                         }
                         Some(Ok(Message::Ping(data))) => {
                             last_received = Instant::now();
-                            let _ = sink.send(Message::Pong(data)).await;
+                            if send_timed(&mut sink, Message::Pong(data)).await.is_err() {
+                                break;
+                            }
                         }
                         Some(Ok(Message::Pong(_))) => {
                             last_received = Instant::now();
@@ -326,7 +382,15 @@ async fn run_relay(
                         tracing::debug!("relay silent past the read timeout");
                         break;
                     }
-                    if sink.send(Message::Ping(Vec::new())).await.is_err() {
+                    // A relay that never confirmed the current
+                    // subscription generation with EOSE inside the
+                    // read timeout is not serving us, whatever else it
+                    // sends; reconnect rather than trust it.
+                    if eose_overdue(&eose_pending, reqs_sent_at, Instant::now()) {
+                        tracing::debug!("relay never confirmed the subscription with EOSE");
+                        break;
+                    }
+                    if send_timed(&mut sink, Message::Ping(Vec::new())).await.is_err() {
                         break;
                     }
                 }
@@ -340,18 +404,28 @@ async fn run_relay(
                         // tags return.
                         break;
                     }
-                    let _ = sink
-                        .send(Message::Text(json!(["CLOSE", SUBSCRIPTION_ID]).to_string()))
-                        .await;
-                    if send_req(&mut sink, &tags, since_for(None)).await.is_err() {
+                    if close_subscriptions(&mut sink, open_subs).await.is_err() {
                         break;
+                    }
+                    match send_reqs(&mut sink, &tags, since_for(None)).await {
+                        Ok(count) => {
+                            open_subs = count;
+                            eose_pending = (0..count).collect();
+                            reqs_sent_at = Instant::now();
+                        }
+                        Err(()) => break,
                     }
                 }
             }
         }
         coverage_lost_at.get_or_insert_with(unix_now);
-        backoff_secs =
-            sleep_backoff(backoff_after_session(backoff_secs, connected_at.elapsed())).await;
+        let Some(next) =
+            sleep_backoff(backoff_after_session(backoff_secs, connected_at.elapsed()), &mut filters)
+                .await
+        else {
+            return;
+        };
+        backoff_secs = next;
     }
 }
 
@@ -435,44 +509,133 @@ fn since_for(coverage_lost_at: Option<u64>) -> u64 {
     since.max(now.saturating_sub(MAX_LOOKBACK_SECS))
 }
 
-async fn send_req<S>(sink: &mut S, tags: &BTreeSet<String>, since: u64) -> Result<(), ()>
+/// One socket send, bounded by SEND_TIMEOUT_SECS. Err means the send
+/// failed OR wedged; either way the caller tears the session down.
+async fn send_timed<S>(sink: &mut S, message: Message) -> Result<(), ()>
 where
     S: SinkExt<Message> + Unpin,
 {
-    let req = json!([
-        "REQ",
-        SUBSCRIPTION_ID,
-        {
-            "kinds": INBOX_KINDS,
-            "#t": tags.iter().collect::<Vec<_>>(),
-            "since": since,
-        }
-    ]);
-    sink.send(Message::Text(req.to_string())).await.map_err(|_| ())
+    match tokio::time::timeout(Duration::from_secs(SEND_TIMEOUT_SECS), sink.send(message)).await
+    {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
 }
 
-/// Returns whether the frame parsed as a protocol message — the
-/// caller's liveness credit — independent of whether it dispatched.
+fn subscription_id(index: usize) -> String {
+    format!("{SUBSCRIPTION_PREFIX}{index}")
+}
+
+/// Whether a frame's subscription id is one of the ids this generation
+/// opened, and which: the prefix must match and the index must be
+/// inside the open count — an id from a stale generation (or invented
+/// by the relay) is nobody's.
+fn our_subscription(id: &str, open_subs: usize) -> Option<usize> {
+    let index = id.strip_prefix(SUBSCRIPTION_PREFIX)?.parse::<usize>().ok()?;
+    (index < open_subs).then_some(index)
+}
+
+/// Whether the current subscription generation is unconfirmed past the
+/// read timeout: REQs were sent, EOSE for at least one of them never
+/// came. Pure, so the decision is testable without a socket.
+fn eose_overdue(pending: &HashSet<usize>, reqs_sent_at: Instant, now: Instant) -> bool {
+    !pending.is_empty()
+        && now.duration_since(reqs_sent_at) >= Duration::from_secs(READ_TIMEOUT_SECS)
+}
+
+/// Send the subscription REQs for a tag set, chunked to REQ_TAG_CHUNK
+/// tags per filter under ids "push-0", "push-1", …. Returns how many
+/// subscriptions were opened, so a refresh can CLOSE them all.
+async fn send_reqs<S>(sink: &mut S, tags: &BTreeSet<String>, since: u64) -> Result<usize, ()>
+where
+    S: SinkExt<Message> + Unpin,
+{
+    let all: Vec<&String> = tags.iter().collect();
+    let mut opened = 0;
+    for (index, chunk) in all.chunks(REQ_TAG_CHUNK).enumerate() {
+        let req = json!([
+            "REQ",
+            subscription_id(index),
+            {
+                "kinds": INBOX_KINDS,
+                "#t": chunk,
+                "since": since,
+            }
+        ]);
+        send_timed(sink, Message::Text(req.to_string())).await?;
+        opened = index + 1;
+    }
+    Ok(opened)
+}
+
+/// CLOSE every subscription the previous generation opened.
+async fn close_subscriptions<S>(sink: &mut S, open_subs: usize) -> Result<(), ()>
+where
+    S: SinkExt<Message> + Unpin,
+{
+    for index in 0..open_subs {
+        send_timed(sink, Message::Text(json!(["CLOSE", subscription_id(index)]).to_string()))
+            .await?;
+    }
+    Ok(())
+}
+
+/// What a text frame earned toward liveness. Only frames that prove
+/// the relay is serving us count: EOSE, NOTICE, OK and the rest used
+/// to all earn credit, which let a relay stay "alive" forever on
+/// NOTICE spam alone.
+#[derive(Debug, PartialEq, Eq)]
+enum FrameCredit {
+    /// A parsed EVENT frame on one of our open subscriptions —
+    /// dispatched or not; matching is a separate question.
+    Event,
+    /// EOSE confirming one of our open subscriptions (its index).
+    Eose(usize),
+    /// Everything else: NOTICE, OK, stale or foreign subscription
+    /// ids, malformed frames. No credit.
+    None,
+}
+
+/// Classify a text frame and dispatch what it carries; the returned
+/// FrameCredit is the caller's liveness accounting.
 fn handle_event(
     text: &str,
     relay_url: &str,
     tags: &BTreeSet<String>,
+    open_subs: usize,
     dispatch_tx: &mpsc::Sender<(String, String)>,
     seen: &Arc<Mutex<SeenEvents>>,
     dropped_wakes: &mut u64,
-) -> bool {
-    let Ok(message) = serde_json::from_str::<Value>(text) else { return false };
-    let Some(parts) = message.as_array() else { return false };
+) -> FrameCredit {
+    let Ok(message) = serde_json::from_str::<Value>(text) else { return FrameCredit::None };
+    let Some(parts) = message.as_array() else { return FrameCredit::None };
+    match parts.first().and_then(Value::as_str) {
+        Some("EOSE") => {
+            let confirmed = parts
+                .get(1)
+                .and_then(Value::as_str)
+                .and_then(|id| our_subscription(id, open_subs));
+            return match confirmed {
+                Some(index) => FrameCredit::Eose(index),
+                None => FrameCredit::None,
+            };
+        }
+        Some("EVENT") => {}
+        _ => return FrameCredit::None,
+    }
     if parts.len() < 3
-        || parts[0].as_str() != Some("EVENT")
-        || parts[1].as_str() != Some(SUBSCRIPTION_ID)
+        || parts[1].as_str().and_then(|id| our_subscription(id, open_subs)).is_none()
     {
-        // EOSE, NOTICE, OK, and the rest of the protocol count as
-        // live; they just dispatch nothing.
-        return !parts.is_empty() && parts[0].as_str().is_some();
+        return FrameCredit::None;
     }
     let event = &parts[2];
-    let Some(event_id) = event.get("id").and_then(Value::as_str) else { return true };
+    // From here on the frame is a well-formed EVENT on one of our
+    // subscriptions carrying an identifiable event: the relay is
+    // serving us, so it earns liveness credit whether or not the event
+    // dispatches — a healthy relay is not obliged to send only matches.
+    let Some(event_id) = event.get("id").and_then(Value::as_str) else {
+        return FrameCredit::None;
+    };
     // The REQ filter asked for the inbox kinds, but the filter is a
     // request, not a guarantee — an event of any other kind must not
     // wake anyone, whatever the relay chose to send.
@@ -481,9 +644,9 @@ fn handle_event(
         .and_then(Value::as_u64)
         .is_some_and(|kind| u32::try_from(kind).is_ok_and(|k| INBOX_KINDS.contains(&k)));
     if !kind_matches {
-        return true;
+        return FrameCredit::Event;
     }
-    let Some(event_tags) = event.get("tags").and_then(Value::as_array) else { return true };
+    let Some(event_tags) = event.get("tags").and_then(Value::as_array) else { return FrameCredit::Event };
     let mut matched: BTreeSet<&str> = BTreeSet::new();
     for entry in event_tags {
         let Some(pair) = entry.as_array() else { continue };
@@ -499,13 +662,13 @@ fn handle_event(
         }
     }
     if matched.is_empty() {
-        return true;
+        return FrameCredit::Event;
     }
     // Dedupe AFTER matching: only a matched event may consume an LRU
     // slot, so a relay streaming harvested event ids cannot evict the
     // ids of real events and re-trigger their pushes.
     if !seen.lock().unwrap().insert(event_id) {
-        return true;
+        return FrameCredit::Event;
     }
     for tag in matched {
         // try_send, never an awaited send: a full dispatch channel
@@ -521,11 +684,33 @@ fn handle_event(
             }
         }
     }
-    true
+    FrameCredit::Event
 }
 
-async fn sleep_backoff(current: u64) -> u64 {
+/// Sleep the backoff, escalating for the next round — but wake early
+/// when the filter set changes mid-sleep: a relay deep in escalated
+/// backoff must not ignore a registration change for up to 120s. An
+/// early wake keeps the current escalation exactly as it was (neither
+/// doubled nor reset): a filter change is no evidence the relay
+/// recovered, and the next failure escalates as usual. `None` means
+/// the filters channel closed and the task must exit.
+async fn sleep_backoff(
+    current: u64,
+    filters: &mut watch::Receiver<BTreeSet<String>>,
+) -> Option<u64> {
     let jitter = rand::thread_rng().gen_range(0..1000);
-    tokio::time::sleep(Duration::from_secs(current) + Duration::from_millis(jitter)).await;
-    (current * 2).min(120)
+    let sleep = tokio::time::sleep(Duration::from_secs(current) + Duration::from_millis(jitter));
+    tokio::pin!(sleep);
+    tokio::select! {
+        _ = &mut sleep => Some((current * 2).min(120)),
+        changed = filters.changed() => {
+            if changed.is_err() {
+                None
+            } else {
+                // Re-dial now with the fresh tags (the outer loop
+                // re-reads them; if they emptied, it parks).
+                Some(current)
+            }
+        }
+    }
 }
