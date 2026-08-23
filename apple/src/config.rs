@@ -111,15 +111,15 @@ impl Config {
         let data_dir = env::var("PUSH_DATA_DIR").unwrap_or_else(|_| "/data".into());
 
         let apns_p8_pem = read_key("PUSH_APNS_KEY_PATH", "PUSH_APNS_KEY_PEM")?;
-        let apns_key_id = env::var("PUSH_APNS_KEY_ID").ok();
-        let apns_team_id = env::var("PUSH_APNS_TEAM_ID").ok();
-        let apns_bundle_id = env::var("PUSH_APNS_BUNDLE_ID").ok();
+        let apns_key_id = env_non_empty("PUSH_APNS_KEY_ID");
+        let apns_team_id = env_non_empty("PUSH_APNS_TEAM_ID");
+        let apns_bundle_id = env_non_empty("PUSH_APNS_BUNDLE_ID");
         let apns_environment =
             Environment::parse(&env::var("PUSH_APNS_ENV").unwrap_or_else(|_| "production".into()))?;
 
         let devicecheck_p8_pem = read_key("PUSH_DEVICECHECK_KEY_PATH", "PUSH_DEVICECHECK_KEY_PEM")?;
-        let devicecheck_key_id = env::var("PUSH_DEVICECHECK_KEY_ID").ok();
-        let devicecheck_team_id = env::var("PUSH_DEVICECHECK_TEAM_ID").ok();
+        let devicecheck_key_id = env_non_empty("PUSH_DEVICECHECK_KEY_ID");
+        let devicecheck_team_id = env_non_empty("PUSH_DEVICECHECK_TEAM_ID");
         let devicecheck_environment = Environment::parse(
             &env::var("PUSH_DEVICECHECK_ENV").unwrap_or_else(|_| "production".into()),
         )?;
@@ -352,14 +352,20 @@ mod tests {
 
 /// The .p8 may arrive as a path (compose secret/volume) or inline (env
 /// var), because deployment shapes differ.
+/// An EMPTY value means unset, same as an absent variable: the
+/// Actions deploy writes `VAR=` lines even for unconfigured secrets,
+/// and an empty PEM treated as present turns the intentionally
+/// credential-less degraded mode into a boot crash-loop.
+fn env_non_empty(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.is_empty())
+}
+
 fn read_key(path_var: &str, pem_var: &str) -> Result<Option<Vec<u8>>, String> {
-    match env::var(path_var) {
-        Ok(path) => Ok(Some(
+    match env_non_empty(path_var) {
+        Some(path) => Ok(Some(
             std::fs::read(&path).map_err(|e| format!("{path_var} {path}: {e}"))?,
         )),
-        Err(_) => Ok(env::var(pem_var)
-            .ok()
-            .map(|pem| pem.replace("\\n", "\n").into_bytes())),
+        None => Ok(env_non_empty(pem_var).map(|pem| pem.replace("\\n", "\n").into_bytes())),
     }
 }
 

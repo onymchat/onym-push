@@ -132,19 +132,30 @@ impl Config {
         // restart crash-loop. A file that exists but will not read or
         // parse still fails loudly: that is a real misconfiguration,
         // not an intentionally keyless deployment.
-        let sa_raw = match env::var("PUSH_GOOGLE_SA_KEY_PATH") {
-            Ok(path) if std::path::Path::new(&path).exists() => Some(
+        // An EMPTY value means unset, same as an absent variable: the
+        // Actions deploy writes `PUSH_GOOGLE_SA_KEY_JSON=` even when
+        // the secret is not configured, and an empty string parsed as
+        // a key file turns the intentionally-keyless degraded mode
+        // into a boot crash-loop.
+        let inline_sa = || {
+            env::var("PUSH_GOOGLE_SA_KEY_JSON")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(String::into_bytes)
+        };
+        let sa_raw = match env::var("PUSH_GOOGLE_SA_KEY_PATH").ok().filter(|v| !v.is_empty()) {
+            Some(path) if std::path::Path::new(&path).exists() => Some(
                 std::fs::read(&path).map_err(|e| format!("PUSH_GOOGLE_SA_KEY_PATH {path}: {e}"))?,
             ),
-            Ok(path) => {
+            Some(path) => {
                 tracing::warn!(
                     %path,
                     "PUSH_GOOGLE_SA_KEY_PATH does not exist — running without Google \
                      credentials unless PUSH_GOOGLE_SA_KEY_JSON is set"
                 );
-                env::var("PUSH_GOOGLE_SA_KEY_JSON").ok().map(String::into_bytes)
+                inline_sa()
             }
-            Err(_) => env::var("PUSH_GOOGLE_SA_KEY_JSON").ok().map(String::into_bytes),
+            None => inline_sa(),
         };
         let google_sa_key = sa_raw
             .map(|raw| ServiceAccountKey::from_json(&raw))
