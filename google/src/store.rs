@@ -521,6 +521,7 @@ impl Store {
             "register",
             i64::MIN,
             usize::MAX,
+            usize::MAX,
             "",
         )
     }
@@ -658,6 +659,7 @@ mod tests {
                 &c1,
                 "register",
                 0,
+                usize::MAX,
                 2,
                 "",
             )
@@ -676,6 +678,7 @@ mod tests {
                 &c2,
                 "register",
                 0,
+                usize::MAX,
                 2,
                 "",
             )
@@ -706,6 +709,7 @@ mod tests {
                 &ca,
                 "register",
                 0,
+                usize::MAX,
                 1,
                 "",
             )
@@ -721,6 +725,7 @@ mod tests {
             &cb,
             "register",
             0,
+            usize::MAX,
             1,
             "",
         );
@@ -748,6 +753,7 @@ mod tests {
                 &cb,
                 "register",
                 0,
+                usize::MAX,
                 2,
                 "",
             )
@@ -771,6 +777,7 @@ mod tests {
                 &c1,
                 "register",
                 0,
+                usize::MAX,
                 0,
                 "wss://default",
             )
@@ -786,6 +793,7 @@ mod tests {
             &c2,
             "register",
             0,
+            usize::MAX,
             0,
             "wss://default",
         );
@@ -814,6 +822,7 @@ mod tests {
                 "register",
                 0,
                 usize::MAX,
+                usize::MAX,
                 "",
             )
             .unwrap();
@@ -827,6 +836,7 @@ mod tests {
             &c,
             "register",
             0,
+            usize::MAX,
             usize::MAX,
             "",
         );
@@ -857,6 +867,7 @@ mod tests {
             "old",
             "register",
             150,
+            usize::MAX,
             usize::MAX,
             "",
         );
@@ -896,5 +907,87 @@ mod tests {
         assert!(!store
             .claim_session_and_delete("dev1", 202, "sig-u2", 0, &c2, "unregister", 0)
             .unwrap());
+    }
+
+    /// The per-device cap counts distinct HOSTS: nine hosts against the
+    /// default cap of eight is refused (a 422 through the API), eight
+    /// is accepted — and the refusal claims nothing, so the identical
+    /// signature and challenge stay usable.
+    #[test]
+    fn the_per_device_host_cap_refuses_a_ninth_host() {
+        let store = Store::in_memory().unwrap();
+        let nine: Vec<(String, String)> = (1..=9)
+            .map(|i| ("tag-a".to_string(), format!("wss://relay{i}.example.com")))
+            .collect();
+        let c = challenge(&store, "register");
+        let refused = store.upsert_registration(
+            "devA", b"e1", &nine, 100, "sig-a", 0, &c, "register", 0, 8, usize::MAX, "",
+        );
+        assert!(
+            matches!(&refused, Err(Error::Capacity(m)) if m.contains("per device")),
+            "{refused:?}"
+        );
+        let eight = &nine[..8];
+        store
+            .upsert_registration(
+                "devA", b"e1", eight, 100, "sig-a", 0, &c, "register", 0, 8, usize::MAX, "",
+            )
+            .unwrap();
+    }
+
+    /// Many paths on one host are ONE host to both caps: a registration
+    /// URL-counting would refuse succeeds, the paths are all genuinely
+    /// stored — and a set of truly distinct hosts over the cap still
+    /// refuses.
+    #[test]
+    fn paths_on_one_host_count_once_against_the_caps() {
+        let store = Store::in_memory().unwrap();
+        // Global cap 1, per-device cap 1: five paths on one host fit.
+        let five_paths: Vec<(String, String)> = (1..=5)
+            .map(|i| ("tag-a".to_string(), format!("wss://relay.example.com/{i}")))
+            .collect();
+        let c1 = challenge(&store, "register");
+        store
+            .upsert_registration(
+                "devA", b"e1", &five_paths, 100, "sig-a", 0, &c1, "register", 0, 1, 1, "",
+            )
+            .unwrap();
+        // All five URLs are watched — the host collapse is accounting
+        // only, not a rewrite of what gets dialed.
+        assert_eq!(store.distinct_relays().unwrap().len(), 5);
+        // Two genuinely distinct hosts against the same caps refuse.
+        let two_hosts = pairs(&[
+            ("tag-b", "wss://relay.example.com/1"),
+            ("tag-b", "wss://other.example.com/1"),
+        ]);
+        let c2 = challenge(&store, "register");
+        let refused = store.upsert_registration(
+            "devB", b"e2", &two_hosts, 100, "sig-b", 0, &c2, "register", 0, 2, 1, "",
+        );
+        assert!(matches!(refused, Err(Error::Capacity(_))));
+    }
+
+    /// The default relay is exempt by HOST: a path variant of the
+    /// exempt relay costs nothing against a zero-size pool.
+    #[test]
+    fn the_exempt_relay_is_exempt_by_host_not_url() {
+        let store = Store::in_memory().unwrap();
+        let c = challenge(&store, "register");
+        store
+            .upsert_registration(
+                "devA",
+                b"e1",
+                &pairs(&[("tag-a", "wss://default/sub")]),
+                100,
+                "sig-a",
+                0,
+                &c,
+                "register",
+                0,
+                0,
+                0,
+                "wss://default",
+            )
+            .unwrap();
     }
 }
