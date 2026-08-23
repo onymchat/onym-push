@@ -239,8 +239,6 @@ impl Store {
 
     /// Every relay with at least one registered tag, with the tag set
     /// to watch on it. Drives the relay pool.
-    // Consumed by the watcher stage of the stack.
-    #[allow(dead_code)]
     pub fn relays_with_tags(&self) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
         let conn = self.lock();
         let mut stmt = conn.prepare("SELECT relay_url, tag FROM subscriptions")?;
@@ -310,8 +308,6 @@ impl Store {
     // semantic; renaming it would ripple through the schema created on
     // the registration branch, so the comment carries the truth.)
 
-    // Consumed by the dispatch stage of the stack.
-    #[allow(dead_code)]
     pub fn last_pushed_at(&self, device_id: &str, tag: &str) -> Result<i64, Error> {
         let conn = self.lock();
         let value = conn
@@ -324,8 +320,6 @@ impl Store {
         Ok(value.unwrap_or(0))
     }
 
-    // Consumed by the dispatch stage of the stack.
-    #[allow(dead_code)]
     pub fn set_last_pushed(&self, device_id: &str, tag: &str, now: i64) -> Result<(), Error> {
         let conn = self.lock();
         conn.execute(

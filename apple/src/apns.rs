@@ -140,7 +140,12 @@ impl ApnsClient {
             .await;
         let response = match response {
             Ok(r) => r,
-            Err(e) => return PushResult::Error(format!("APNs unreachable: {e}")),
+            // without_url: reqwest's Display appends the request URL,
+            // and this URL carries the device token in its path. The
+            // error must never hand the token to the logs.
+            Err(e) => {
+                return PushResult::Error(format!("APNs unreachable: {}", e.without_url()))
+            }
         };
         let status = response.status().as_u16();
         let retry_after = parse_retry_after(

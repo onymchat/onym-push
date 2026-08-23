@@ -42,6 +42,15 @@
 //!   huge-union relay, which now streams every inbox-kind event. The
 //!   side benefit: a firehose REQ stops disclosing the full
 //!   registered-tag list to that relay.
+//! - Liveness credit — what satisfies the read timeout — is earned
+//!   only by frames that prove the relay is serving us: EVENTs on our
+//!   open subscriptions whose kind is one of INBOX_KINDS, EOSE
+//!   confirming the current generation, and protocol ping/pong.
+//!   NOTICE, off-kind EVENTs, and junk earn none — every REQ is
+//!   kinds-filtered, so off-kind traffic proves nothing, and post-EOSE
+//!   it must not hold the socket open forever. A tag match is
+//!   deliberately NOT required for credit: in firehose mode the REQ
+//!   names no tags, so most legitimate events won't match ours.
 //! - The socket sink lives in a dedicated writer task behind a bounded
 //!   channel: every select! arm enqueues frames with try_send and can
 //!   never be parked by a slow peer, so the read timeout keeps firing
@@ -218,8 +227,10 @@ fn reconcile(
             return;
         }
     };
-    // The default relay is always watched, even with nothing to watch
-    // yet — the connection is warm when the first registration lands.
+    // The default relay always has a task, even with nothing to watch
+    // yet — the task parks on the empty filter set without dialing (a
+    // subscription-less socket buys nothing) and dials the moment the
+    // first registration lands.
     desired.entry(state.config.default_relay.clone()).or_default();
 
     handles.retain(|url, handle| {
@@ -390,8 +401,12 @@ async fn run_relay(
                     continue;
                 }
             };
-        // The REQs above reach back over the gap; coverage is live.
-        coverage_lost_at = None;
+        // coverage_lost_at is NOT cleared here: the REQs above were
+        // only ENQUEUED to the writer, which a wedged peer can stall
+        // past its timeout — clearing now would discard the recorded
+        // outage window without a confirmed subscription. It clears on
+        // the first EOSE of the current generation (below), the
+        // relay's own word that the subscription is live.
         tracing::debug!(tags = tags.len(), subscriptions = open_subs, "relay subscribed");
 
         let mut ping = tokio::time::interval(Duration::from_secs(PING_INTERVAL_SECS));
@@ -409,9 +424,10 @@ async fn run_relay(
                 message = stream.next() => {
                     // Liveness credit only for frames that prove the
                     // relay is doing its job: EVENTs on our
-                    // subscriptions that parse, EOSE confirmations,
-                    // and protocol-level ping/pong (a pong proves the
-                    // peer's control plane). NOTICE spam and other
+                    // subscriptions that parse AND carry an inbox
+                    // kind, EOSE confirmations, and protocol-level
+                    // ping/pong (a pong proves the peer's control
+                    // plane). NOTICE spam, off-kind events, and other
                     // well-formed junk earn nothing — a relay must not
                     // satisfy the read timeout forever on the strength
                     // of garbage arriving.
@@ -422,6 +438,12 @@ async fn run_relay(
                                 FrameCredit::Eose(index) => {
                                     last_received = Instant::now();
                                     eose_pending.remove(&index);
+                                    // Subscription confirmed by the
+                                    // relay: the REQs that reached back
+                                    // over the gap are live, so
+                                    // coverage is genuinely restored.
+                                    // (The teardown below re-stamps.)
+                                    coverage_lost_at = None;
                                 }
                                 FrameCredit::None => {}
                             }
@@ -483,7 +505,11 @@ async fn run_relay(
                         break;
                     }
                     generation += 1;
-                    match send_reqs(&out, &tags, since_for(None), generation) {
+                    // coverage_lost_at is usually None here (the prior
+                    // generation's EOSE cleared it); when the refresh
+                    // races an unconfirmed subscription it still holds
+                    // the gap, and the new REQs must keep reaching back.
+                    match send_reqs(&out, &tags, since_for(coverage_lost_at), generation) {
                         Ok(count) => {
                             open_subs = count;
                             eose_pending = (0..count).collect();
@@ -741,13 +767,17 @@ fn close_subscriptions(
 /// NOTICE spam alone.
 #[derive(Debug, PartialEq, Eq)]
 enum FrameCredit {
-    /// A parsed EVENT frame on one of our open subscriptions —
-    /// dispatched or not; matching is a separate question.
+    /// A parsed EVENT frame on one of our open subscriptions whose
+    /// kind is one of INBOX_KINDS — dispatched or not; TAG matching is
+    /// a separate question (deliberately: in firehose mode the REQ
+    /// names no tags, so an honest relay's frames mostly won't match
+    /// ours).
     Event,
     /// EOSE confirming one of our open subscriptions (its index).
     Eose(usize),
-    /// Everything else: NOTICE, OK, stale or foreign subscription
-    /// ids, malformed frames. No credit.
+    /// Everything else: NOTICE, OK, off-kind EVENTs, stale or foreign
+    /// subscription ids, malformed frames. No credit — every REQ is
+    /// kinds-filtered, so off-kind traffic proves nothing.
     None,
 }
 
@@ -789,22 +819,25 @@ fn handle_event(
         return FrameCredit::None;
     }
     let event = &parts[2];
-    // From here on the frame is a well-formed EVENT on one of our
-    // subscriptions carrying an identifiable event: the relay is
-    // serving us, so it earns liveness credit whether or not the event
-    // dispatches — a healthy relay is not obliged to send only matches.
     let Some(event_id) = event.get("id").and_then(Value::as_str) else {
         return FrameCredit::None;
     };
     // The REQ filter asked for the inbox kinds, but the filter is a
     // request, not a guarantee — an event of any other kind must not
-    // wake anyone, whatever the relay chose to send.
+    // wake anyone, whatever the relay chose to send. Nor does it earn
+    // liveness credit: every REQ this session sends is kinds-filtered,
+    // so a relay honoring ANY of them delivers only inbox-kind events,
+    // and one streaming other kinds is not serving us — post-EOSE it
+    // must not hold the socket open forever on that junk. From the
+    // kind check on, the event earns credit whether or not a TAG
+    // matches: in firehose mode the REQ named no tags, so most
+    // legitimate frames from an honest relay won't match ours.
     let kind_matches = event
         .get("kind")
         .and_then(Value::as_u64)
         .is_some_and(|kind| u32::try_from(kind).is_ok_and(|k| INBOX_KINDS.contains(&k)));
     if !kind_matches {
-        return FrameCredit::Event;
+        return FrameCredit::None;
     }
     let Some(event_tags) = event.get("tags").and_then(Value::as_array) else { return FrameCredit::Event };
     let mut matched: BTreeSet<&str> = BTreeSet::new();
@@ -847,7 +880,10 @@ fn handle_event(
         {
             all_sent = false;
             *dropped_wakes += 1;
-            if *dropped_wakes == 1 || dropped_wakes.is_multiple_of(100) {
+            // Not u64::is_multiple_of: that needs Rust ≥ 1.87, and the
+            // crate pins no rust-version — plain modulo builds anywhere.
+            #[allow(clippy::manual_is_multiple_of)]
+            if *dropped_wakes == 1 || *dropped_wakes % 100 == 0 {
                 // Fixed line, count only: no tags, no URLs.
                 tracing::warn!(dropped = *dropped_wakes, "dispatch queue full; wake dropped");
             }
