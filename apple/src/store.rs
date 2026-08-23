@@ -394,8 +394,6 @@ impl Store {
             &uuid::Uuid::new_v4().to_string(),
             i64::MIN,
             usize::MAX,
-            usize::MAX,
-            usize::MAX,
             "",
         )
     }
@@ -535,8 +533,6 @@ mod tests {
                 100,
                 "sig-1",
                 0,
-                usize::MAX,
-                usize::MAX,
                 2,
                 "",
             )
@@ -551,8 +547,6 @@ mod tests {
                 200,
                 "sig-2",
                 0,
-                usize::MAX,
-                usize::MAX,
                 2,
                 "",
             )
@@ -578,8 +572,6 @@ mod tests {
                 100,
                 "sig-a",
                 0,
-                usize::MAX,
-                usize::MAX,
                 1,
                 "",
             )
@@ -591,8 +583,6 @@ mod tests {
             100,
             "sig-b",
             0,
-            usize::MAX,
-            usize::MAX,
             1,
             "",
         );
@@ -615,8 +605,6 @@ mod tests {
                 100,
                 "sig-b",
                 0,
-                usize::MAX,
-                usize::MAX,
                 2,
                 "",
             )
@@ -636,8 +624,6 @@ mod tests {
                 100,
                 "sig-a",
                 0,
-                usize::MAX,
-                usize::MAX,
                 0,
                 "wss://default",
             )
@@ -649,71 +635,36 @@ mod tests {
             100,
             "sig-a",
             0,
-            usize::MAX,
-            usize::MAX,
             0,
             "wss://default",
         );
         assert!(matches!(replay, Err(Error::SignatureInvalid(_))));
     }
 
-    /// The per-device cap counts distinct HOSTS: nine hosts against the
-    /// default cap of eight is refused (a 422 through the API), eight
-    /// is accepted — and the refusal claims nothing, so the identical
-    /// signature stays usable.
+    /// One device's paths on a host do not bar another device from the
+    /// same host: the per-host URL cap is per DEVICE (enforced in the
+    /// handler), so the store accepts a second device's URL on a host
+    /// someone else already filled — only the global URL budget can
+    /// refuse it. This is what makes four fabricated registrations
+    /// unable to block a popular relay host for everyone.
     #[test]
-    fn the_per_device_host_cap_refuses_a_ninth_host() {
+    fn another_devices_paths_do_not_block_a_host() {
         let store = Store::in_memory().unwrap();
-        let nine: Vec<(String, String)> = (1..=9)
-            .map(|i| ("tag-a".to_string(), format!("wss://relay{i}.example.com")))
-            .collect();
-        let refused = store.upsert_registration(
-            "devA", b"e1", &nine, 100, "sig-a", 0, 8, usize::MAX, usize::MAX, "",
-        );
-        assert!(
-            matches!(&refused, Err(Error::Capacity(m)) if m.contains("per device")),
-            "{refused:?}"
-        );
-        let eight = &nine[..8];
-        store
-            .upsert_registration("devA", b"e1", eight, 100, "sig-a", 0, 8, usize::MAX, usize::MAX, "")
-            .unwrap();
-    }
-
-    /// The per-host cap in action: four paths on one host register
-    /// fine — every URL genuinely stored, each one a socket the global
-    /// cap accounts for — and a fifth URL on the same host refuses
-    /// with capacity, claiming nothing, even when another device
-    /// brings it. One host is one host: paths cannot amplify it.
-    #[test]
-    fn a_fifth_url_on_one_host_refuses_and_claims_nothing() {
-        let store = Store::in_memory().unwrap();
-        // Per-device 1 host, per-host 4 URLs, global 50.
         let four_paths: Vec<(String, String)> = (1..=4)
             .map(|i| ("tag-a".to_string(), format!("wss://relay.example.com/{i}")))
             .collect();
         store
-            .upsert_registration("devA", b"e1", &four_paths, 100, "sig-a", 0, 1, 4, 50, "")
+            .upsert_registration("devA", b"e1", &four_paths, 100, "sig-a", 0, 50, "")
             .unwrap();
         // All four URLs are watched: paths are genuinely different
         // endpoints, each holding a socket.
         assert_eq!(store.distinct_relays().unwrap().len(), 4);
-        // A fifth URL on the same host — another device, so only the
-        // shared per-host count can catch it — refuses.
+        // A fifth URL on the same host, from a DIFFERENT device: fine.
         let fifth = pairs(&[("tag-b", "wss://relay.example.com/5")]);
-        let refused =
-            store.upsert_registration("devB", b"e2", &fifth, 100, "sig-b", 0, 1, 4, 50, "");
-        assert!(
-            matches!(&refused, Err(Error::Capacity(m)) if m.contains("per host")),
-            "{refused:?}"
-        );
-        // The refusal claimed nothing: no rows, and the signature is
-        // still usable once the host has room.
-        assert_eq!(store.distinct_relays().unwrap().len(), 4);
-        assert!(!store.delete_device("devB").unwrap(), "no devB row may exist");
         store
-            .upsert_registration("devB", b"e2", &fifth, 100, "sig-b", 0, 1, 5, 50, "")
+            .upsert_registration("devB", b"e2", &fifth, 100, "sig-b", 0, 50, "")
             .unwrap();
+        assert_eq!(store.distinct_relays().unwrap().len(), 5);
     }
 
     /// The global cap is URL-denominated, because sockets are per URL:
@@ -726,12 +677,99 @@ mod tests {
             ("tag-a", "wss://relay.example.com/2"),
         ]);
         let refused = store.upsert_registration(
-            "devA", b"e1", &two_paths, 100, "sig-a", 0, 1, 4, 1, "",
+            "devA", b"e1", &two_paths, 100, "sig-a", 0, 1, "",
         );
         assert!(matches!(refused, Err(Error::Capacity(_))));
         store
-            .upsert_registration("devA", b"e1", &two_paths, 100, "sig-a", 0, 1, 4, 2, "")
+            .upsert_registration("devA", b"e1", &two_paths, 100, "sig-a", 0, 2, "")
             .unwrap();
+    }
+
+    /// The grandfather clause. A pool can exceed the cap only from the
+    /// outside — the operator lowering it — and the devices inside
+    /// must not be starved for it: a refresh that leaves the pool no
+    /// larger always succeeds, a shrink succeeds, and only net growth
+    /// is refused. The invariant: an over-cap pool can only shrink or
+    /// hold, never grow.
+    #[test]
+    fn an_over_cap_pool_can_hold_or_shrink_but_never_grow() {
+        let store = Store::in_memory().unwrap();
+        let three = pairs(&[
+            ("tag-a", "wss://x"),
+            ("tag-a", "wss://y"),
+            ("tag-a", "wss://z"),
+        ]);
+        // devA registers three relays under a generous cap; the
+        // operator then lowers the cap to 2 (modeled by passing 2
+        // below). The pool is now over cap through no fault of devA's.
+        store.upsert_registration("devA", b"e1", &three, 100, "sig-1", 0, 50, "").unwrap();
+
+        // A pure refresh — the identical set — succeeds under the
+        // lowered cap: the pool holds at 3.
+        store.upsert_registration("devA", b"e1", &three, 200, "sig-2", 0, 2, "").unwrap();
+        assert_eq!(store.distinct_relays().unwrap().len(), 3);
+
+        // A swap that does not net-grow (still three URLs) succeeds.
+        let swapped = pairs(&[
+            ("tag-a", "wss://x"),
+            ("tag-a", "wss://y"),
+            ("tag-a", "wss://w"),
+        ]);
+        store.upsert_registration("devA", b"e1", &swapped, 300, "sig-3", 0, 2, "").unwrap();
+        assert_eq!(store.distinct_relays().unwrap().len(), 3);
+
+        // Net growth is refused — for devA itself and for a stranger —
+        // and the refusal claims nothing.
+        let four = pairs(&[
+            ("tag-a", "wss://x"),
+            ("tag-a", "wss://y"),
+            ("tag-a", "wss://w"),
+            ("tag-a", "wss://v"),
+        ]);
+        let refused =
+            store.upsert_registration("devA", b"e1", &four, 400, "sig-4", 0, 2, "");
+        assert!(matches!(refused, Err(Error::Capacity(_))));
+        let stranger = pairs(&[("tag-b", "wss://v")]);
+        let refused =
+            store.upsert_registration("devB", b"e2", &stranger, 400, "sig-5", 0, 2, "");
+        assert!(matches!(refused, Err(Error::Capacity(_))));
+        assert_eq!(store.distinct_relays().unwrap().len(), 3);
+        assert!(!store.delete_device("devB").unwrap(), "no devB row may exist");
+        // The refused signature stays claimable: the same bytes
+        // succeed once the pool has room.
+        store.delete_device("devA").unwrap();
+        store.upsert_registration("devB", b"e2", &stranger, 500, "sig-5", 0, 2, "").unwrap();
+
+        // A shrink from over cap succeeds even while still over it.
+        let store = Store::in_memory().unwrap();
+        store.upsert_registration("devC", b"e3", &three, 100, "sig-6", 0, 50, "").unwrap();
+        let two = pairs(&[("tag-a", "wss://x"), ("tag-a", "wss://y")]);
+        store.upsert_registration("devC", b"e3", &two, 200, "sig-7", 0, 1, "").unwrap();
+        assert_eq!(store.distinct_relays().unwrap().len(), 2);
+    }
+
+    /// A panic while the store lock is held must not poison every
+    /// later request: the lock helper recovers the connection (an open
+    /// transaction would have rolled back when its guard dropped), and
+    /// ordinary operations keep working.
+    #[test]
+    fn a_poisoned_lock_recovers_instead_of_bricking_the_store() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"e1", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        let result = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = store.lock();
+                    panic!("a request panics while holding the store");
+                })
+                .join()
+        });
+        assert!(result.is_err(), "the panic must have happened");
+        // The mutex is now poisoned; every operation still works.
+        assert_eq!(store.relays_with_tags().unwrap().len(), 1);
+        store.seed_registration("dev2", b"e2", &pairs(&[("tag-b", "wss://r2")]), 200).unwrap();
+        assert_eq!(store.distinct_relays().unwrap().len(), 2);
+        assert!(store.delete_device("dev1").unwrap());
     }
 
     /// The default relay is exempt by exact URL: the configured URL
@@ -750,8 +788,6 @@ mod tests {
                 "sig-a",
                 0,
                 0,
-                0,
-                0,
                 "wss://default",
             )
             .unwrap();
@@ -765,8 +801,6 @@ mod tests {
             100,
             "sig-b",
             0,
-            1,
-            1,
             0,
             "wss://default",
         );

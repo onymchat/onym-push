@@ -645,16 +645,17 @@ mod tests {
 
     /// A transient refusal must not burn the single-use signature:
     /// once the cause is gone, resubmitting the IDENTICAL body
-    /// succeeds. Exercised with the global relay cap — the same
+    /// succeeds. Exercised with the global relay cap — a NET-GROWTH
     /// request is refused while another device holds the pool, and
     /// accepted after that device unregisters.
     #[tokio::test]
     async fn a_capacity_refusal_does_not_burn_the_signature() {
         let mut config = testutil::test_config();
-        config.max_relays_global = 0;
+        config.max_relays_global = 1;
         let state = testutil::make_state(config);
-        // Another device already watches a third-party relay,
-        // overflowing a zero cap for everyone.
+        crate::ssrf::stub_resolver::install(&["fourth.example.com"]);
+        // Another device already fills the one-relay pool, so a new
+        // third-party relay would be net growth past the cap.
         state
             .store
             .seed_registration(
@@ -666,7 +667,7 @@ mod tests {
             .unwrap();
 
         let user = TestUser::new(1);
-        let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]);
+        let body = register_body(&state, &user, &[(TAG, &["wss://fourth.example.com"])]);
         let (status, answer) = call(&state, "/v1/register", body.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         assert_eq!(answer["error"], "capacity");
@@ -676,6 +677,53 @@ mod tests {
         // refusal claimed nothing.
         state.store.delete_device("other-device").unwrap();
         let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// The grandfather clause end to end: other devices fill the pool
+    /// past what this device could newly ask for, yet its replace-all
+    /// refresh of relays it already holds succeeds — the pool does not
+    /// grow, so the cap has nothing to refuse. A shrink succeeds too.
+    #[tokio::test]
+    async fn a_refresh_is_never_starved_by_a_full_pool() {
+        let mut config = testutil::test_config();
+        config.max_relays_global = 1;
+        let state = testutil::make_state(config);
+        crate::ssrf::stub_resolver::install(&["mine.example.com"]);
+
+        // This device registers its relay while there is room.
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://mine.example.com"])]);
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+
+        // Another device fills the pool past the cap (seeded directly:
+        // the store models an operator-lowered cap the same way).
+        state
+            .store
+            .seed_registration(
+                "other-device",
+                b"enc",
+                &[("00ff00ff00ff00ff".to_string(), "wss://third.example.com".to_string())],
+                100,
+            )
+            .unwrap();
+
+        // The periodic refresh — the same subscription set, a fresh
+        // timestamp (a real refresh comes later, and an identical-
+        // second body would reuse the signature bytes and be refused
+        // as a replay) — succeeds although the pool is over cap:
+        // nothing grows.
+        let later =
+            util::format_timestamp(OffsetDateTime::now_utc() + time::Duration::seconds(5));
+        let refresh =
+            register_body_at(&state, &user, &[(TAG, &["wss://mine.example.com"])], &later);
+        let (status, answer) = call(&state, "/v1/register", refresh).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+
+        // A shrink to the default relay only also succeeds.
+        let shrink = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]);
+        let (status, answer) = call(&state, "/v1/register", shrink).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
     }
 
@@ -746,6 +794,153 @@ mod tests {
         // rule doing its job.)
         let (status, _) = call(&state, "/v1/unregister", unregister_body(&state, &user, 1)).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The per-host URL cap is the device's own: a fourth distinct URL
+    /// on one host (cap 3 in test_config) refuses with 422 capacity —
+    /// before any DNS, which the stub's empty lookup log proves.
+    #[tokio::test]
+    async fn a_devices_own_fourth_url_on_one_host_is_refused_before_dns() {
+        let state = testutil::make_state(testutil::test_config());
+        crate::ssrf::stub_resolver::install(&["relay.example.com"]);
+        let user = TestUser::new(1);
+        let second_tag = "00ff00ff00ff00ff";
+        let body = register_body(
+            &state,
+            &user,
+            &[
+                (TAG, &["wss://relay.example.com/1", "wss://relay.example.com/2"]),
+                (second_tag, &["wss://relay.example.com/3", "wss://relay.example.com/4"]),
+            ],
+        );
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(answer["error"], "capacity");
+        assert!(answer["message"].as_str().unwrap().contains("per host"), "{answer}");
+        assert!(
+            crate::ssrf::stub_resolver::lookups().is_empty(),
+            "the refusal must cost no DNS"
+        );
+    }
+
+    /// ...and it is NOT a pool-wide count: another device's URLs on a
+    /// host do not block this device from registering that host.
+    #[tokio::test]
+    async fn another_devices_urls_do_not_block_a_host_for_this_device() {
+        let mut config = testutil::test_config();
+        config.max_relays_global = 10;
+        let state = testutil::make_state(config);
+        crate::ssrf::stub_resolver::install(&["relay.example.com"]);
+        // Another device already holds three URLs (its own per-host
+        // maximum) on the host.
+        state
+            .store
+            .seed_registration(
+                "other-device",
+                b"enc",
+                &[
+                    ("00ff00ff00ff00ff".to_string(), "wss://relay.example.com/1".to_string()),
+                    ("00ff00ff00ff00ff".to_string(), "wss://relay.example.com/2".to_string()),
+                    ("00ff00ff00ff00ff".to_string(), "wss://relay.example.com/3".to_string()),
+                ],
+                100,
+            )
+            .unwrap();
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://relay.example.com/mine"])]);
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// Too many hosts refuses with capacity BEFORE any DNS — the
+    /// unresolvable names in the request are never looked up — while
+    /// the same names within the caps fail as relay_invalid, proving
+    /// the ordering: deterministic caps first, network last.
+    #[tokio::test]
+    async fn cap_refusals_cost_no_dns_and_precede_resolution() {
+        let state = testutil::make_state(testutil::test_config());
+        // The stub resolves nothing: any lookup would fail — and the
+        // log shows whether one was even attempted.
+        crate::ssrf::stub_resolver::install(&[]);
+        let user = TestUser::new(1);
+        // Four distinct hosts against test_config's per-device cap of
+        // three, spread across tags to stay inside the per-tag cap.
+        let body = register_body(
+            &state,
+            &user,
+            &[
+                (TAG, &["wss://a.example.com", "wss://b.example.com"]),
+                ("00ff00ff00ff00ff", &["wss://c.example.com", "wss://d.example.com"]),
+            ],
+        );
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(answer["error"], "capacity");
+        assert!(crate::ssrf::stub_resolver::lookups().is_empty(), "no DNS may have run");
+
+        // Within the caps, the same unresolvable names DO reach DNS
+        // and refuse as relay_invalid.
+        let body = register_body(&state, &user, &[(TAG, &["wss://a.example.com"])]);
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"], "relay_invalid");
+        assert_eq!(crate::ssrf::stub_resolver::lookups(), vec!["a.example.com".to_string()]);
+    }
+
+    /// DNS is deduped by HOST, not URL: two paths on one host cost one
+    /// lookup.
+    #[tokio::test]
+    async fn dns_lookups_are_deduped_by_host() {
+        let state = testutil::make_state(testutil::test_config());
+        crate::ssrf::stub_resolver::install(&["relay.example.com"]);
+        let user = TestUser::new(1);
+        let body = register_body(
+            &state,
+            &user,
+            &[(TAG, &["wss://relay.example.com/a", "wss://relay.example.com/b"])],
+        );
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(
+            crate::ssrf::stub_resolver::lookups(),
+            vec!["relay.example.com".to_string()],
+            "one host, one lookup"
+        );
+    }
+
+    /// The fixed-window limiter: the window admits its budget, refuses
+    /// the next request, and a new window admits again. Tested with an
+    /// injected clock — the window arithmetic is what matters.
+    #[test]
+    fn the_register_window_admits_refuses_and_rolls_over() {
+        let mut config = testutil::test_config();
+        config.register_rate_limit_per_min = 2;
+        let state = testutil::make_state(config);
+        let start = OffsetDateTime::now_utc();
+        assert!(claim_register_slot(&state, start).is_ok());
+        assert!(claim_register_slot(&state, start + time::Duration::seconds(10)).is_ok());
+        let refused = claim_register_slot(&state, start + time::Duration::seconds(20));
+        assert!(matches!(refused, Err(Error::RateLimited(_))), "{refused:?}");
+        // The window rolls over one minute after it opened.
+        assert!(claim_register_slot(&state, start + time::Duration::seconds(61)).is_ok());
+    }
+
+    /// Register and unregister share one budget, and the refusal
+    /// surfaces as HTTP 429 with the client-known "capacity" code.
+    #[tokio::test]
+    async fn the_rate_limit_answers_429_across_both_endpoints() {
+        let mut config = testutil::test_config();
+        config.register_rate_limit_per_min = 1;
+        let state = testutil::make_state(config);
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]);
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        // The second request of the window — an unregister — is
+        // refused with 429 and the capacity code.
+        let (status, answer) = call(&state, "/v1/unregister", unregister_body(&state, &user, 0)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{answer}");
+        assert_eq!(answer["error"], "capacity");
     }
 
     #[tokio::test]

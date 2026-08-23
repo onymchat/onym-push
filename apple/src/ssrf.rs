@@ -69,6 +69,53 @@ pub fn relay_host(normalized: &str) -> &str {
     rest.split('/').next().unwrap_or(rest)
 }
 
+/// Test seam for the resolver: tests must not depend on the network,
+/// and the caps/ordering tests need to observe WHICH names were
+/// looked up (and how often) without a real lookup happening. When
+/// installed, hosts in `public_hosts` resolve to one public address;
+/// every other host fails as unresolvable. Thread-local because
+/// `#[tokio::test]` runs on a current-thread runtime.
+#[cfg(test)]
+pub(crate) mod stub_resolver {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    thread_local! {
+        static STUB: RefCell<Option<(BTreeSet<String>, Vec<String>)>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Install the stub with the set of hosts that should resolve
+    /// publicly. Clears any recorded lookups.
+    pub fn install(public_hosts: &[&str]) {
+        STUB.with(|stub| {
+            *stub.borrow_mut() =
+                Some((public_hosts.iter().map(|h| h.to_string()).collect(), Vec::new()));
+        });
+    }
+
+    /// The hosts looked up since `install`, in order.
+    pub fn lookups() -> Vec<String> {
+        STUB.with(|stub| {
+            stub.borrow().as_ref().map(|(_, seen)| seen.clone()).unwrap_or_default()
+        })
+    }
+
+    /// `None` when no stub is installed (the real resolver runs).
+    pub(super) fn resolve(host: &str) -> Option<Result<Vec<std::net::IpAddr>, String>> {
+        STUB.with(|stub| {
+            let mut stub = stub.borrow_mut();
+            let (public_hosts, seen) = stub.as_mut()?;
+            seen.push(host.to_string());
+            Some(if public_hosts.contains(host) {
+                Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))])
+            } else {
+                Err(format!("{host}: does not resolve"))
+            })
+        })
+    }
+}
+
 /// Resolve the URL's host and require every answer to be globally
 /// routable. Returns the resolved addresses so a connect path can dial
 /// exactly what was vetted.
@@ -77,6 +124,10 @@ pub async fn resolves_publicly(normalized: &str) -> Result<Vec<IpAddr>, String> 
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .ok_or_else(|| format!("{normalized:?} is not a normalized relay URL"))?;
+    #[cfg(test)]
+    if let Some(stubbed) = stub_resolver::resolve(&host) {
+        return stubbed;
+    }
     // A resolver that hangs must not hang the request handler with it:
     // an unbounded lookup times out as a failure after five seconds.
     let lookup = tokio::time::timeout(
