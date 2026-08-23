@@ -731,9 +731,13 @@ mod tests {
             PushResult::Retry("APNs 503 again".into()),
         ]);
         send(&tx, "tag-a", RELAY_A).await;
-        // First attempt within jitter (≤15s)…
+        // First attempt within jitter (≤15s). The retry may ALSO have
+        // fired by now — with a small first jitter, floor (5s) + retry
+        // jitter can land inside this window — so this checkpoint
+        // asserts only that the first attempt happened; the exact
+        // count and spacing are judged at the final checkpoint.
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-        assert_eq!(wakes.lock().unwrap().len(), 1);
+        assert!(!wakes.lock().unwrap().is_empty());
         // …its one retry lands within floor (5s) + jitter (≤15s)…
         tokio::time::sleep(std::time::Duration::from_secs(25)).await;
         {

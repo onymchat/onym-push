@@ -102,21 +102,6 @@ pub async fn resolves_publicly(normalized: &str) -> Result<Vec<IpAddr>, String> 
     Ok(addrs)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn relay_host_strips_scheme_and_path() {
-        assert_eq!(relay_host("wss://relay.example.com"), "relay.example.com");
-        assert_eq!(relay_host("wss://relay.example.com/sub/path"), "relay.example.com");
-        assert_eq!(
-            relay_host(&normalize_relay_url("wss://Relay.Example.com/inbox/").unwrap()),
-            "relay.example.com"
-        );
-    }
-}
-
 /// Globally routable, by exclusion of everything an internal network
 /// might answer on. Stable Rust has no `is_global`, so the ranges are
 /// spelled out.
@@ -204,6 +189,16 @@ fn is_global(addr: &IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_host_strips_scheme_and_path() {
+        assert_eq!(relay_host("wss://relay.example.com"), "relay.example.com");
+        assert_eq!(relay_host("wss://relay.example.com/sub/path"), "relay.example.com");
+        assert_eq!(
+            relay_host(&normalize_relay_url("wss://Relay.Example.com/inbox/").unwrap()),
+            "relay.example.com"
+        );
+    }
 
     #[test]
     fn normalization_accepts_and_canonicalizes_sane_relays() {
