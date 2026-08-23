@@ -90,6 +90,20 @@ async fn main() {
         );
         None
     };
+    // The development environment restores the no-deviceToken path even
+    // with credentials configured (simulators cannot mint a token).
+    // That is the same effective posture as PUSH_ALLOW_NO_DEVICECHECK,
+    // so it earns the same boot-time warning — an operator who set
+    // PUSH_DEVICECHECK_ENV=development in production would otherwise
+    // silently run without required attestation.
+    if device_check.is_some()
+        && config.devicecheck_environment == devicecheck::Environment::Development
+    {
+        tracing::warn!(
+            "PUSH_DEVICECHECK_ENV=development — device attestation is effectively \
+             optional: registrations without a deviceToken are accepted in this mode."
+        );
+    }
 
     if !config.apns_configured() {
         tracing::warn!(

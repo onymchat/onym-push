@@ -48,9 +48,16 @@ relay pool. Be precise about what bounds it. A "device" here is
 `sha256(apns_token)`, and nothing binds that token to the attested device — a
 single genuine Apple device can mint unlimited fabricated tokens, each a fresh
 device as far as the per-device caps can see. The per-device caps are therefore
-hygiene against buggy clients, **not** a security bound. The actual bound is
-the global relay cap plus required attestation: filling the pool takes at least
-one genuine Apple device, and the pool can never exceed its configured size. A
+hygiene against buggy clients, **not** a security bound — with one exception:
+the per-device distinct-relay cap (`PUSH_MAX_RELAYS_PER_DEVICE`, default 8,
+validated at boot to never exceed the global cap) does bound what any *single*
+registration can add to the pool, so filling it takes many fabricated devices
+rather than one request. Both it and the global cap count distinct relay
+**hosts**, not URLs — many paths on one host are one host's worth of pool, so a
+path-per-registration cannot amplify one host across the budget. The actual
+security bound remains the global relay cap plus required attestation: filling
+the pool takes at least one genuine Apple device, and the pool can never exceed
+its configured size. A
 determined attested abuser can still fill the third-party-relay pool for
 everyone. The degraded state is "no third-party relays for anyone" — service on
 the default relay is unaffected. A capacity refusal consumes nothing: the

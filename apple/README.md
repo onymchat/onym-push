@@ -9,7 +9,9 @@ One table maps `device_id` (a hash of the APNs token) to the token
 encrypted at rest, plus the inbox tags and relay URLs the device asked
 to watch. The user key that signs a registration is verified and
 discarded. No IPs, no identities, no message content — and tags appear
-in logs only at debug level.
+in logs only at debug level. Refused requests log only their error
+code; the detail (which quotes the client's own strings — tags, relay
+URLs) goes to the response body alone.
 
 ## Endpoints
 
@@ -35,6 +37,13 @@ Registered relay URLs are an SSRF surface (the watcher opens outbound
 WebSockets to them): `wss` only, FQDN hosts on port 443, and every
 resolved address must be globally routable — re-checked at every
 connect, not just at registration.
+
+Relay capacity is counted by distinct **host**: the global pool cap
+(`PUSH_MAX_RELAYS_GLOBAL`) and the per-device cap
+(`PUSH_MAX_RELAYS_PER_DEVICE`, boot-validated to fit inside the global
+cap) both ignore URL paths, so one host with many paths is one host of
+budget. The default relay's host is exempt from both. See the root
+README for why the per-device cap exists.
 
 ## Configuration
 

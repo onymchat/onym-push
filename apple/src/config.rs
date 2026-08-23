@@ -47,6 +47,14 @@ pub struct Config {
     /// service will ever hold.
     pub max_tags_per_device: usize,
     pub max_relays_per_tag: usize,
+    /// Distinct third-party relay HOSTS one device may hold at once.
+    /// Unlike the other per-device caps (hygiene against buggy
+    /// clients), this one bounds what a single registration can add to
+    /// the shared pool: without it, tags × relays-per-tag (16 × 4 = 64)
+    /// exceeds the whole global pool (50), so one device could fill it
+    /// in a single request. Must not exceed `max_relays_global`;
+    /// validated at boot.
+    pub max_relays_per_device: usize,
     pub max_relays_global: usize,
 
     /// Floor between two pushes to the same (device, tag), seconds.
@@ -91,6 +99,10 @@ impl Config {
         let default_relay = crate::ssrf::normalize_relay_url(&default_relay)
             .map_err(|e| format!("PUSH_DEFAULT_RELAY is not a valid relay URL — {e}"))?;
 
+        let max_relays_per_device = parse_or("PUSH_MAX_RELAYS_PER_DEVICE", 8)?;
+        let max_relays_global = parse_or("PUSH_MAX_RELAYS_GLOBAL", 50)?;
+        validate_relay_caps(max_relays_per_device, max_relays_global)?;
+
         Ok(Self {
             bind_addr,
             store_path,
@@ -108,7 +120,8 @@ impl Config {
             default_relay,
             max_tags_per_device: parse_or("PUSH_MAX_TAGS_PER_DEVICE", 16)?,
             max_relays_per_tag: parse_or("PUSH_MAX_RELAYS_PER_TAG", 4)?,
-            max_relays_global: parse_or("PUSH_MAX_RELAYS_GLOBAL", 50)?,
+            max_relays_per_device,
+            max_relays_global,
             min_interval_secs: parse_or("PUSH_MIN_INTERVAL_SECS", 5)?,
             jitter_max_secs: parse_or("PUSH_JITTER_MAX_SECS", 15)?,
             stale_days: parse_or("PUSH_STALE_DAYS", 60)?,
@@ -159,8 +172,12 @@ Optional:
   PUSH_DEFAULT_RELAY            Always-watched relay (default: wss://nostr.onym.app)
   PUSH_MAX_TAGS_PER_DEVICE      Default: 16
   PUSH_MAX_RELAYS_PER_TAG       Default: 4
-  PUSH_MAX_RELAYS_GLOBAL        Distinct third-party relays watched at once
-                                (default: 50)
+  PUSH_MAX_RELAYS_PER_DEVICE    Distinct third-party relay hosts one device may
+                                hold (default: 8). Bounds a single device's
+                                contribution to the global pool; must not
+                                exceed PUSH_MAX_RELAYS_GLOBAL.
+  PUSH_MAX_RELAYS_GLOBAL        Distinct third-party relay hosts watched at
+                                once (default: 50)
   PUSH_MIN_INTERVAL_SECS        Floor between pushes to one (device, tag)
                                 (default: 5)
   PUSH_JITTER_MAX_SECS          Random delay bound before each push (default: 15)
@@ -169,6 +186,34 @@ Optional:
   PUSH_SESSION_MAX_SKEW_SECS    Freshness window for signed session timestamps
                                 (default: 300)
 "#
+    }
+}
+
+/// A per-device relay cap above the global cap would be a lie — it
+/// promises a device room the pool can never grant. Refused at boot,
+/// where the operator can fix the environment, not at first request.
+fn validate_relay_caps(per_device: usize, global: usize) -> Result<(), String> {
+    if per_device > global {
+        return Err(format!(
+            "PUSH_MAX_RELAYS_PER_DEVICE ({per_device}) must not exceed \
+             PUSH_MAX_RELAYS_GLOBAL ({global}): a single device cannot be \
+             promised more relays than the whole pool holds"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_caps_must_nest() {
+        assert!(validate_relay_caps(8, 50).is_ok());
+        assert!(validate_relay_caps(50, 50).is_ok());
+        let err = validate_relay_caps(51, 50).unwrap_err();
+        assert!(err.contains("PUSH_MAX_RELAYS_PER_DEVICE"));
+        assert!(err.contains("PUSH_MAX_RELAYS_GLOBAL"));
     }
 }
 

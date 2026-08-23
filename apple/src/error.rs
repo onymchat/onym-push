@@ -1,6 +1,16 @@
 //! Errors, and their mapping onto HTTP status codes. Same envelope the
 //! moderation backend answers with, so the iOS clients share a decoder
 //! shape: `{"error": <code>, "message": <text>}`.
+//!
+//! Logging discipline: a refused request's detail goes to the RESPONSE
+//! BODY only — the client is told exactly what was wrong with its own
+//! data, while the operator's log records nothing but the error code.
+//! Refusal messages quote client-controlled strings (tags, relay URLs,
+//! key references), so logging them would hand every client a lever
+//! into the operator's logs and contradict the README's promise that
+//! no tags land there at the default level. Internal errors invert the
+//! split: full detail in the log (it names store paths and upstream
+//! failures the operator needs), a fixed body for the caller.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -62,7 +72,9 @@ impl IntoResponse for Error {
             tracing::error!(error = %self, "request failed");
             "internal error".to_string()
         } else {
-            tracing::warn!(error = %self, "request refused");
+            // Code only — the message quotes the client's own strings
+            // (see the module comment), which must not reach the log.
+            tracing::warn!(code = self.code(), "request refused");
             self.to_string()
         };
         let body = Json(json!({
