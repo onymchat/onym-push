@@ -210,7 +210,7 @@ mod tests {
         matches!(result, PushResult::Gone)
     }
     fn is_retry(result: PushResult) -> bool {
-        matches!(result, PushResult::Retry(_))
+        matches!(result, PushResult::Retry(..))
     }
     fn is_error(result: PushResult) -> bool {
         matches!(result, PushResult::Error(_))
@@ -218,8 +218,8 @@ mod tests {
 
     #[test]
     fn a_200_is_success_and_a_404_is_gone() {
-        assert!(matches!(classify_response(200, ""), PushResult::Success));
-        assert!(is_gone(classify_response(404, "")));
+        assert!(matches!(classify_response(200, "", None), PushResult::Success));
+        assert!(is_gone(classify_response(404, "", None)));
     }
 
     /// The documented v1 error shape: `error.details[].errorCode ==
@@ -229,29 +229,29 @@ mod tests {
         let body = r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[
             {"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError",
              "errorCode":"UNREGISTERED"}]}}"#;
-        assert!(is_gone(classify_response(400, body)));
+        assert!(is_gone(classify_response(400, body, None)));
     }
 
     #[test]
     fn a_not_found_status_is_gone() {
         let body = r#"{"error":{"code":404,"status":"NOT_FOUND","message":"Requested entity was not found."}}"#;
-        assert!(is_gone(classify_response(400, body)));
+        assert!(is_gone(classify_response(400, body, None)));
     }
 
     /// A drifted or truncated body still deletes a dead registration
     /// rather than retrying it forever: the substring fallback.
     #[test]
     fn the_substring_fallback_catches_unparseable_bodies() {
-        assert!(is_gone(classify_response(400, "…errorCode: UNREGISTERED (truncated")));
-        assert!(is_gone(classify_response(400, "status NOT_FOUND, not json at all")));
+        assert!(is_gone(classify_response(400, "…errorCode: UNREGISTERED (truncated", None)));
+        assert!(is_gone(classify_response(400, "status NOT_FOUND, not json at all", None)));
         // But an unrelated 400 body is an error, not gone.
-        assert!(is_error(classify_response(400, r#"{"error":{"status":"INVALID_ARGUMENT"}}"#)));
+        assert!(is_error(classify_response(400, r#"{"error":{"status":"INVALID_ARGUMENT"}}"#, None)));
     }
 
     #[test]
     fn throttling_and_server_errors_earn_a_retry() {
         for status in [429u16, 500, 502, 503] {
-            assert!(is_retry(classify_response(status, "busy")), "{status}");
+            assert!(is_retry(classify_response(status, "busy", None)), "{status}");
         }
     }
 
@@ -265,13 +265,30 @@ mod tests {
         for status in [200u16, 400, 404, 410, 429, 500, 503] {
             assert!(!status_invalidates_bearer(status), "{status}");
         }
-        assert!(is_retry(classify_response(401, "unauthorized")));
-        assert!(is_retry(classify_response(403, "forbidden")));
+        assert!(is_retry(classify_response(401, "unauthorized", None)));
+        assert!(is_retry(classify_response(403, "forbidden", None)));
     }
 
     #[test]
     fn anything_else_is_a_final_error() {
-        assert!(is_error(classify_response(400, "bad request")));
-        assert!(is_error(classify_response(418, "teapot")));
+        assert!(is_error(classify_response(400, "bad request", None)));
+        assert!(is_error(classify_response(418, "teapot", None)));
+    }
+
+    /// Retry-After is honored only in its delta-seconds form; the
+    /// http-date form and garbage are treated as absent — the normal
+    /// floor-and-jitter schedule is always a safe answer.
+    #[test]
+    fn retry_after_parses_seconds_and_treats_the_rest_as_absent() {
+        use std::time::Duration;
+        assert_eq!(parse_retry_after(Some("30")), Some(Duration::from_secs(30)));
+        assert_eq!(parse_retry_after(Some(" 120 ")), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after(Some("0")), Some(Duration::from_secs(0)));
+        assert_eq!(parse_retry_after(None), None);
+        assert_eq!(parse_retry_after(Some("")), None);
+        assert_eq!(parse_retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
+        assert_eq!(parse_retry_after(Some("-5")), None);
+        assert_eq!(parse_retry_after(Some("soon")), None);
+        assert_eq!(parse_retry_after(Some("1.5")), None);
     }
 }

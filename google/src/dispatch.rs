@@ -731,8 +731,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_transient_refusal_earns_exactly_one_jittered_retry() {
         let (state, tx, wakes) = setup(vec![
-            PushResult::Retry("FCM 503".into()),
-            PushResult::Retry("FCM 503 again".into()),
+            PushResult::Retry("FCM 503".into(), None),
+            PushResult::Retry("FCM 503 again".into(), None),
         ]);
         send(&tx, "tag-a", RELAY_A).await;
         // First attempt within jitter (≤15s). The retry may ALSO have
@@ -758,6 +758,86 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_secs(120)).await;
         assert_eq!(wakes.lock().unwrap().len(), 2);
     }
+
+    /// A FINAL failure (an FCM 400 for a bad-but-not-dead token, say)
+    /// stamps the attempt time like a success would: the next event
+    /// for that (device, tag) sits behind the floor instead of firing
+    /// one outbound request per relay event forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_attempt_still_arms_the_floor() {
+        let (state, tx, wakes) =
+            setup(vec![PushResult::Error("FCM 400: INVALID_ARGUMENT".into())]);
+        send(&tx, "tag-a", RELAY_A).await;
+        // Past max jitter: the failing attempt has fired (and settled).
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+        let failed_at = wakes.lock().unwrap()[0].at;
+
+        // The next event must wait out the floor measured from the
+        // FAILED attempt — an Error outcome is still an attempt.
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let min_interval = state.config.min_interval_secs;
+        assert!(
+            recorded[1].at.duration_since(failed_at)
+                >= std::time::Duration::from_secs(min_interval),
+            "the attempt after a failure must sit behind the floor"
+        );
+    }
+
+    /// A Retry-After longer than the normal floor-plus-jitter defers
+    /// the one retry to the server's ask; the cap and the
+    /// floor-preserving direction live in the pure helper below.
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_defers_the_retry_beyond_the_normal_schedule() {
+        let (_state, tx, wakes) = setup(vec![PushResult::Retry(
+            "FCM 429".into(),
+            Some(std::time::Duration::from_secs(60)),
+        )]);
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+        let refused_at = wakes.lock().unwrap()[0].at;
+
+        // Well past the normal floor (5s) + jitter (≤15s), still
+        // inside the server's 60s ask: no retry yet.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1, "the retry must honor Retry-After");
+
+        tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            recorded[1].at.duration_since(refused_at) >= std::time::Duration::from_secs(60),
+            "the retry lands no earlier than the server asked"
+        );
+    }
+
+    /// The scheduling decision: Retry-After may only lengthen the
+    /// normal delay, never shorten it below the privacy floor, and an
+    /// hour-long header is capped rather than obeyed.
+    #[test]
+    fn retry_after_lengthens_but_never_shortens_and_is_capped() {
+        let normal = Duration::from_secs(12);
+        assert_eq!(retry_delay(normal, None), normal);
+        // Shorter than the schedule: the floor wins.
+        assert_eq!(retry_delay(normal, Some(Duration::from_secs(1))), normal);
+        // Longer: the server's ask wins.
+        assert_eq!(
+            retry_delay(normal, Some(Duration::from_secs(60))),
+            Duration::from_secs(60)
+        );
+        // Absurd: capped at five minutes.
+        assert_eq!(retry_delay(normal, Some(Duration::from_secs(3600))), RETRY_AFTER_CAP);
+        // A capped ask still never undercuts a longer schedule.
+        assert_eq!(
+            retry_delay(Duration::from_secs(400), Some(Duration::from_secs(3600))),
+            Duration::from_secs(400)
+        );
+    }
+
 
     /// The collapse key is stable within an epoch (collapse must work
     /// across a day of undelivered pushes) and rotates across epochs
