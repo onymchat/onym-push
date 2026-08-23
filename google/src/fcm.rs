@@ -90,7 +90,12 @@ impl FcmClient {
             .await;
         let response = match response {
             Ok(r) => r,
-            Err(e) => return PushResult::Error(format!("FCM unreachable: {e}")),
+            // without_url as hygiene, mirroring the APNs client: the
+            // FCM URL carries no token, but no reqwest error in this
+            // crate stringifies with its URL attached.
+            Err(e) => {
+                return PushResult::Error(format!("FCM unreachable: {}", e.without_url()))
+            }
         };
         let status = response.status().as_u16();
         if status == 200 {

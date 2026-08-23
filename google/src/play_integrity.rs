@@ -151,7 +151,12 @@ impl PlayIntegrity {
             .json(&DecodeBody { integrity_token })
             .send()
             .await
-            .map_err(|e| Error::Internal(format!("decodeIntegrityToken unreachable: {e}")))?;
+            // without_url as hygiene: this URL carries no secret, but
+            // no reqwest error in this crate stringifies with its URL
+            // attached.
+            .map_err(|e| {
+                Error::Internal(format!("decodeIntegrityToken unreachable: {}", e.without_url()))
+            })?;
 
         let status = response.status();
         let text = response.text().await.unwrap_or_default();

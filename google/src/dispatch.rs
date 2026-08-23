@@ -401,8 +401,17 @@ impl<S: WakeSink> Dispatcher<S> {
             return;
         }
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let mut last =
-            blocking(|| self.state.store.last_pushed_at(&device_id, &tag)).unwrap_or(0);
+        // A failed floor read must fail toward silence, like everything
+        // else here: treating it as floor zero would grant per-message
+        // resolution exactly when the store is unhappy. Assuming a
+        // just-stamped attempt costs at most one delayed wake.
+        let mut last = match blocking(|| self.state.store.last_pushed_at(&device_id, &tag)) {
+            Ok(last) => last,
+            Err(e) => {
+                tracing::warn!(error = %e, "push floor read failed; assuming a fresh attempt");
+                now
+            }
+        };
         if is_retry {
             // settle() stamped the failed attempt already; this max is
             // belt-and-braces against that write having failed — a

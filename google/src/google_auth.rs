@@ -133,7 +133,12 @@ impl GoogleAuth {
             ])
             .send()
             .await
-            .map_err(|e| Error::Internal(format!("token endpoint unreachable: {e}")))?;
+            // without_url: reqwest's Display appends the request URL,
+            // and the token_uri comes from the service-account key
+            // file — it stays out of error strings and logs.
+            .map_err(|e| {
+                Error::Internal(format!("token endpoint unreachable: {}", e.without_url()))
+            })?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
