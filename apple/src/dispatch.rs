@@ -20,10 +20,11 @@
 //! may only wake devices that registered it for the tag, never devices
 //! subscribed to the same tag on other relays. The collapse key stays
 //! (device, tag), so an event mirrored across a device's relays is
-//! still a single push — and the (event, device) guard (`RecentWakes`)
-//! extends that across time: a copy of the same event arriving via a
-//! different relay AFTER the push fired (reconnect replay reaches back
-//! up to ten minutes) re-wakes nobody.
+//! still a single push — and the (event, device, tag) guard
+//! (`RecentWakes`) extends that across time: a copy of the same event
+//! arriving via a different relay AFTER the push fired (reconnect
+//! replay reaches back up to ten minutes) re-wakes nobody for the tag
+//! already served.
 //!
 //! Structure of the loop: three `select!` arms that never block each
 //! other. Matched events drain continuously; an expired queue entry
@@ -70,7 +71,7 @@ fn blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// How long an (event_id, device_id) wake record is retained. The
+/// How long an (event_id, device_id, tag) wake record is retained. The
 /// watcher's reconnect lookback (`MAX_LOOKBACK_SECS`, 600s) is the
 /// horizon inside which another relay can replay an already-dispatched
 /// event; 900s is that horizon plus margin, so within the entire
@@ -78,24 +79,30 @@ fn blocking<T>(f: impl FnOnce() -> T) -> T {
 const WAKE_GUARD_TTL: Duration = Duration::from_secs(900);
 
 /// Memory backstop on the guard: a flood of distinct events across a
-/// large device pool must not grow the set without bound. At ~100
-/// bytes a pair this caps the guard around 10 MB; evicting the oldest
-/// record early merely degrades that pair to the min-interval floor.
+/// large device pool must not grow the set without bound. At ~120
+/// bytes a record (the key grew a 16-char tag when the guard went
+/// tag-scoped) this caps the guard around 12 MB; evicting the oldest
+/// record early merely degrades that record to the min-interval floor.
 const WAKE_GUARD_MAX: usize = 100_000;
 
-/// Time-bounded set of (event_id, device_id) pairs already enqueued
-/// for a wake — the cross-relay duplicate guard.
+/// Time-bounded set of (event_id, device_id, tag) triples already
+/// enqueued for a wake — the cross-relay duplicate guard.
 ///
 /// Why this granularity and not a shared event-id LRU across relay
 /// tasks: dispatch is (tag, relay)-scoped, and a shared per-event LRU
 /// would let relay A's copy of a mirrored event suppress the wake owed
 /// to a device subscribed ONLY via relay B (a review-round correctness
 /// fix keeps the watcher LRUs per relay task for exactly that reason).
-/// Keying by (event, device) suppresses only what is genuinely a
-/// duplicate: this device was already enqueued for this exact event,
-/// whichever relay carried it.
+/// And why the TAG is in the key: one event can match two of a
+/// device's tags, and each (device, tag) pair owns its own collapse
+/// key and its own push — an (event, device) key would let the first
+/// tag's enqueue swallow the second tag's wake outright. Keying by
+/// (event, device, tag) suppresses only what is genuinely a duplicate:
+/// this device was already enqueued for this exact event AND tag,
+/// whichever relay carried it — the mirrored-relay same-tag case the
+/// guard exists for.
 ///
-/// Pairs are recorded at ENQUEUE time, not at send time: the pending
+/// Records are made at ENQUEUE time, not at send time: the pending
 /// (device, tag) collapse already absorbs multiples that arrive before
 /// the push fires; what it cannot stop is a RE-enqueue after the push
 /// fired, when another relay replays the same event more than the
@@ -109,15 +116,16 @@ struct RecentWakes {
     /// Insertion-ordered records with their enqueue instants
     /// (tokio::time::Instant, so paused-time tests exercise the TTL);
     /// expired entries are pruned from the front on each touch.
-    order: VecDeque<(tokio::time::Instant, (String, String))>,
-    set: HashSet<(String, String)>,
+    order: VecDeque<(tokio::time::Instant, (String, String, String))>,
+    set: HashSet<(String, String, String)>,
 }
 
 impl RecentWakes {
-    /// True if this (event, device) pair is fresh — recorded now, wake
-    /// it. False if the pair is already held: the device was already
-    /// enqueued for this event via some relay; skip it.
-    fn check_and_record(&mut self, event_id: &str, device_id: &str) -> bool {
+    /// True if this (event, device, tag) triple is fresh — recorded
+    /// now, wake it. False if the triple is already held: the device
+    /// was already enqueued for this event and tag via some relay;
+    /// skip it.
+    fn check_and_record(&mut self, event_id: &str, device_id: &str, tag: &str) -> bool {
         let now = tokio::time::Instant::now();
         // Prune expired records from the front (insertion order is
         // time order), then enforce the hard cap.
@@ -129,7 +137,7 @@ impl RecentWakes {
                 break;
             }
         }
-        let key = (event_id.to_string(), device_id.to_string());
+        let key = (event_id.to_string(), device_id.to_string(), tag.to_string());
         if self.set.contains(&key) {
             return false;
         }
@@ -315,6 +323,14 @@ impl Dispatcher {
         pending: &mut HashSet<(String, String)>,
         recent_wakes: &mut RecentWakes,
     ) {
+        // No push sink configured: nothing downstream could ever send,
+        // so spend nothing here — no store query, no guard record, no
+        // pending key, no queue entry. The one warn at boot already
+        // said the service is watch-only; per-event logging would
+        // repeat it forever.
+        if self.apns.is_none() {
+            return;
+        }
         let devices = match blocking(|| self.state.store.devices_for_tag_on_relay(tag, relay_url))
         {
             Ok(d) => d,
@@ -324,11 +340,12 @@ impl Dispatcher {
             }
         };
         for (device_id, _) in devices {
-            // The cross-relay guard: a device already enqueued for this
-            // exact event — via ANY relay — is not enqueued again. See
-            // RecentWakes for why the key is (event, device) and why
-            // recording happens here, at the enqueue decision point.
-            if !recent_wakes.check_and_record(event_id, &device_id) {
+            // The cross-relay guard: a device already enqueued for
+            // this exact (event, tag) — via ANY relay — is not
+            // enqueued again. See RecentWakes for why the key is
+            // (event, device, tag) and why recording happens here, at
+            // the enqueue decision point.
+            if !recent_wakes.check_and_record(event_id, &device_id, tag) {
                 continue;
             }
             self.enqueue_device(

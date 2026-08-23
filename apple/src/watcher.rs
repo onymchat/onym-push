@@ -26,11 +26,33 @@
 //!   which is why every dispatched wake carries the event id.
 //! - A slot in the dedupe LRU is consumed only by events that MATCH a
 //!   watched tag — a relay streaming harvested event ids must not be
-//!   able to evict the ids of real, matched events.
+//!   able to evict the ids of real, matched events. And a matched
+//!   event consumes its slot only once EVERY matched tag was handed to
+//!   the dispatcher: a wake dropped on a full dispatch channel leaves
+//!   the event unremembered, so a relay replay retries it, while the
+//!   dispatcher's (event, device, tag) guard keeps the tags that DID
+//!   send from waking twice.
+//! - Subscriptions per connection are bounded at SUBS_PER_CONNECTION.
+//!   While the relay's tag union fits SUBS_PER_CONNECTION chunks of
+//!   REQ_TAG_CHUNK tags, the REQs carry `#t` filters; past that the
+//!   session switches to FIREHOSE mode — one kinds-only subscription,
+//!   filtered locally against the watched set in handle_event (the
+//!   same matched-tag check both modes go through). The trade, taken
+//!   deliberately: bounded subscriptions cost bandwidth on a
+//!   huge-union relay, which now streams every inbox-kind event. The
+//!   side benefit: a firehose REQ stops disclosing the full
+//!   registered-tag list to that relay.
+//! - The socket sink lives in a dedicated writer task behind a bounded
+//!   channel: every select! arm enqueues frames with try_send and can
+//!   never be parked by a slow peer, so the read timeout keeps firing
+//!   whatever the write side is doing. The writer applies the send
+//!   timeout; when a send fails or wedges it exits, and the session
+//!   arm watching its handle tears the connection down through the
+//!   normal reconnect path.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
@@ -45,8 +67,11 @@ use crate::ssrf;
 
 /// Nostr kinds carrying sealed inbox envelopes: current and legacy.
 const INBOX_KINDS: [u32; 2] = [34113, 24113];
-/// Subscription ids are "push-0", "push-1", … — one per REQ chunk.
-const SUBSCRIPTION_PREFIX: &str = "push-";
+/// Subscription ids are "push-g0-0", "push-g0-1", … — one per REQ
+/// chunk, carrying the subscription GENERATION so a stale EOSE from a
+/// generation the refresh already closed can never satisfy the current
+/// generation's confirmation expectation.
+const SUBSCRIPTION_PREFIX: &str = "push-g";
 /// Tags per REQ filter. One filter carrying every tag registered for
 /// the relay can exceed real relays' filter limits — implementations
 /// cap the JSON size of a filter and the length of a `#t` list, and
@@ -55,6 +80,15 @@ const SUBSCRIPTION_PREFIX: &str = "push-";
 /// ~400 bytes of tag data per filter, comfortably inside the limits
 /// observed in the wild, while keeping the REQ count small.
 const REQ_TAG_CHUNK: usize = 20;
+/// Subscriptions per connection. Public relays cap concurrent
+/// subscriptions per socket — commonly somewhere between 10 and 20
+/// (strfry defaults to 20, many operators configure less) — and answer
+/// the excess with CLOSED, a NOTICE, or a disconnect. A REQ the relay
+/// refused never gets its EOSE, which would trip the per-generation
+/// EOSE deadline and reconnect forever. Ten stays inside every limit
+/// observed in the wild; a tag union too large for ten chunked REQs
+/// switches the session to firehose mode instead (see the module doc).
+const SUBS_PER_CONNECTION: usize = 10;
 /// Reconnect lookback cap: how far back `since` may reach after a
 /// disconnect. Gaps longer than this are dropped rather than replayed
 /// as a push storm.
@@ -65,14 +99,24 @@ const PING_INTERVAL_SECS: u64 = 30;
 const READ_TIMEOUT_SECS: u64 = 90;
 /// Bound on each dial step (TCP connect, TLS + WebSocket handshake).
 const CONNECT_TIMEOUT_SECS: u64 = 15;
-/// Bound on every socket send. A sink send is feed-plus-flush, and the
-/// flush parks forever when the peer stops reading TCP — wedging the
-/// whole select! loop inside whichever arm sent, where the read
-/// timeout can never fire and the pool's is_finished() health check
-/// still sees a live task. On elapse the session is torn down through
-/// the normal reconnect path, counting as a failed session for the
-/// survival-gated backoff.
+/// Bound on every socket send, applied inside the writer task. A sink
+/// send is feed-plus-flush, and the flush parks forever when the peer
+/// stops reading TCP. The select! loop never touches the sink — arms
+/// only enqueue onto the writer's bounded channel — so a wedged peer
+/// wedges the WRITER, whose exit the session notices and answers by
+/// tearing the connection down through the normal reconnect path,
+/// counting as a failed session for the survival-gated backoff.
 const SEND_TIMEOUT_SECS: u64 = 10;
+/// The writer task's inbox. A generation re-issue is at most
+/// SUBS_PER_CONNECTION CLOSEs plus SUBS_PER_CONNECTION REQs plus a
+/// pong and a ping in flight; 64 is comfortable headroom, and a
+/// channel this deep filling up means the writer has been wedged past
+/// its own timeout anyway.
+const OUTBOX_CAPACITY: usize = 64;
+/// How often the pool owner re-runs reconcile unprompted, so a relay
+/// task that died is reaped and respawned even when no registration
+/// ever changes on a quiet service.
+const HEALTH_TICK_SECS: u64 = 60;
 /// A session must survive this long before its backoff resets: a
 /// relay that completes the handshake and then immediately closes
 /// must keep escalating, or the accept-then-close pattern becomes a
@@ -110,6 +154,10 @@ struct SeenEvents {
 }
 
 impl SeenEvents {
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+
     fn insert(&mut self, id: &str) -> bool {
         if self.set.contains(id) {
             return false;
@@ -132,9 +180,15 @@ impl SeenEvents {
 }
 
 /// Owner task: reconcile relay tasks against the store on every
-/// registration change. Runs for the life of the process.
+/// registration change — and on a steady health tick, so a dead relay
+/// task is reaped and respawned even when the service is quiet and no
+/// registration ever changes. Runs for the life of the process.
 pub async fn run_pool(state: Arc<AppState>, dispatch_tx: mpsc::Sender<(String, String, String)>) {
     let mut handles: HashMap<String, RelayHandle> = HashMap::new();
+    let mut health = tokio::time::interval(Duration::from_secs(HEALTH_TICK_SECS));
+    // A missed tick is a reconcile that already happened late; there
+    // is nothing to catch up on.
+    health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         // Arm the notification before reconciling, so a registration
@@ -145,7 +199,10 @@ pub async fn run_pool(state: Arc<AppState>, dispatch_tx: mpsc::Sender<(String, S
         tokio::pin!(changed);
         changed.as_mut().enable();
         reconcile(&state, &dispatch_tx, &mut handles);
-        changed.await;
+        tokio::select! {
+            _ = changed => {}
+            _ = health.tick() => {}
+        }
     }
 }
 
@@ -215,7 +272,8 @@ async fn run_relay(
     mut filters: watch::Receiver<BTreeSet<String>>,
     dispatch_tx: mpsc::Sender<(String, String, String)>,
 ) {
-    let seen = Arc::new(Mutex::new(SeenEvents::default()));
+    // Owned by this task alone — one relay task, one LRU, no sharing.
+    let mut seen = SeenEvents::default();
     let mut backoff_secs: u64 = 1;
     // Wakes dropped because the dispatch channel was full; counted
     // (never named) so the operator can see sustained pressure.
@@ -307,13 +365,23 @@ async fn run_relay(
         // (judged at disconnect, below). Accept-then-immediately-close
         // keeps escalating like any other failure.
         let connected_at = Instant::now();
-        let (mut sink, mut stream) = ws.split();
+        let (sink, mut stream) = ws.split();
+        // The sink moves into its own writer task behind a bounded
+        // channel: no select! arm below ever awaits the socket, so a
+        // peer that stops reading TCP wedges the writer — never the
+        // loop that must keep judging the read timeout.
+        let (out, outbox) = mpsc::channel::<Message>(OUTBOX_CAPACITY);
+        let mut writer = tokio::spawn(run_writer(sink, outbox));
 
+        // Each (re)subscription within this session is a GENERATION:
+        // ids carry it, EOSE accounting matches only the current one.
+        let mut generation: u64 = 0;
         let mut tags = filters.borrow().clone();
         let mut open_subs =
-            match send_reqs(&mut sink, &tags, since_for(coverage_lost_at)).await {
+            match send_reqs(&out, &tags, since_for(coverage_lost_at), generation) {
                 Ok(count) => count,
                 Err(()) => {
+                    writer.abort();
                     coverage_lost_at.get_or_insert_with(unix_now);
                     let Some(next) = sleep_backoff(backoff_secs, &mut filters).await else {
                         return;
@@ -349,7 +417,7 @@ async fn run_relay(
                     // of garbage arriving.
                     match message {
                         Some(Ok(Message::Text(text))) => {
-                            match handle_event(&text, &url, &tags, open_subs, &dispatch_tx, &seen, &mut dropped_wakes) {
+                            match handle_event(&text, &url, &tags, generation, open_subs, &dispatch_tx, &mut seen, &mut dropped_wakes) {
                                 FrameCredit::Event => last_received = Instant::now(),
                                 FrameCredit::Eose(index) => {
                                     last_received = Instant::now();
@@ -360,7 +428,7 @@ async fn run_relay(
                         }
                         Some(Ok(Message::Ping(data))) => {
                             last_received = Instant::now();
-                            if send_timed(&mut sink, Message::Pong(data)).await.is_err() {
+                            if enqueue_out(&out, Message::Pong(data)).is_err() {
                                 break;
                             }
                         }
@@ -391,12 +459,13 @@ async fn run_relay(
                         tracing::debug!("relay never confirmed the subscription with EOSE");
                         break;
                     }
-                    if send_timed(&mut sink, Message::Ping(Vec::new())).await.is_err() {
+                    if enqueue_out(&out, Message::Ping(Vec::new())).is_err() {
                         break;
                     }
                 }
                 changed = filters.changed() => {
                     if changed.is_err() {
+                        writer.abort();
                         return;
                     }
                     tags = filters.borrow().clone();
@@ -405,10 +474,16 @@ async fn run_relay(
                         // tags return.
                         break;
                     }
-                    if close_subscriptions(&mut sink, open_subs).await.is_err() {
+                    // A full re-issue on every registration change:
+                    // the filters watch fires only on real
+                    // modification, and the replay a fresh `since`
+                    // invites is absorbed by the seen-LRU plus the
+                    // dispatcher's wake guard.
+                    if close_subscriptions(&out, generation, open_subs).is_err() {
                         break;
                     }
-                    match send_reqs(&mut sink, &tags, since_for(None)).await {
+                    generation += 1;
+                    match send_reqs(&out, &tags, since_for(None), generation) {
                         Ok(count) => {
                             open_subs = count;
                             eose_pending = (0..count).collect();
@@ -417,8 +492,16 @@ async fn run_relay(
                         Err(()) => break,
                     }
                 }
+                // The writer exiting means a send failed or wedged
+                // past its timeout: the connection is not writable,
+                // whatever the read side still delivers.
+                _ = &mut writer => {
+                    tracing::debug!("relay writer ended; tearing the session down");
+                    break;
+                }
             }
         }
+        writer.abort();
         coverage_lost_at.get_or_insert_with(unix_now);
         let Some(next) =
             sleep_backoff(backoff_after_session(backoff_secs, connected_at.elapsed()), &mut filters)
@@ -511,7 +594,7 @@ fn since_for(coverage_lost_at: Option<u64>) -> u64 {
 }
 
 /// One socket send, bounded by SEND_TIMEOUT_SECS. Err means the send
-/// failed OR wedged; either way the caller tears the session down.
+/// failed OR wedged; either way the writer exits and the session ends.
 async fn send_timed<S>(sink: &mut S, message: Message) -> Result<(), ()>
 where
     S: SinkExt<Message> + Unpin,
@@ -523,17 +606,67 @@ where
     }
 }
 
-fn subscription_id(index: usize) -> String {
-    format!("{SUBSCRIPTION_PREFIX}{index}")
+/// The writer task: sole owner of the socket sink, draining the
+/// session's outbox with the send timeout applied per frame. Exits on
+/// the first failed or wedged send — dropping the outbox receiver, so
+/// every enqueue thereafter fails — and the session loop, which also
+/// watches this task's handle, tears the connection down.
+async fn run_writer<S>(mut sink: S, mut outbox: mpsc::Receiver<Message>)
+where
+    S: SinkExt<Message> + Unpin,
+{
+    while let Some(message) = outbox.recv().await {
+        if send_timed(&mut sink, message).await.is_err() {
+            return;
+        }
+    }
 }
 
-/// Whether a frame's subscription id is one of the ids this generation
-/// opened, and which: the prefix must match and the index must be
-/// inside the open count — an id from a stale generation (or invented
-/// by the relay) is nobody's.
-fn our_subscription(id: &str, open_subs: usize) -> Option<usize> {
-    let index = id.strip_prefix(SUBSCRIPTION_PREFIX)?.parse::<usize>().ok()?;
+/// Hand a frame to the writer without ever awaiting: the arms of the
+/// session loop must stay responsive whatever the socket is doing. Err
+/// (writer gone, or an outbox so deep the writer must be wedged) ends
+/// the session.
+fn enqueue_out(out: &mpsc::Sender<Message>, message: Message) -> Result<(), ()> {
+    out.try_send(message).map_err(|_| ())
+}
+
+fn subscription_id(generation: u64, index: usize) -> String {
+    format!("{SUBSCRIPTION_PREFIX}{generation}-{index}")
+}
+
+/// Whether a frame's subscription id is one of the ids the CURRENT
+/// generation opened, and which: the prefix and generation must match
+/// and the index must be inside the open count. An id from a stale
+/// generation — a late EOSE for subscriptions a refresh already
+/// closed — or invented by the relay is nobody's, and in particular
+/// must never satisfy the re-armed EOSE expectation.
+fn our_subscription(id: &str, generation: u64, open_subs: usize) -> Option<usize> {
+    let rest = id.strip_prefix(SUBSCRIPTION_PREFIX)?;
+    let (id_generation, index) = rest.split_once('-')?;
+    if id_generation.parse::<u64>().ok()? != generation {
+        return None;
+    }
+    let index = index.parse::<usize>().ok()?;
     (index < open_subs).then_some(index)
+}
+
+/// How a session subscribes, chosen from the size of the tag union at
+/// (re)subscribe time.
+#[derive(Debug, PartialEq, Eq)]
+enum SubscriptionMode {
+    /// Tag-filtered REQs, REQ_TAG_CHUNK tags each, at most
+    /// SUBS_PER_CONNECTION of them.
+    Chunked,
+    /// One kinds-only REQ; tags are filtered locally in handle_event.
+    Firehose,
+}
+
+fn subscription_mode(tag_count: usize) -> SubscriptionMode {
+    if tag_count <= SUBS_PER_CONNECTION * REQ_TAG_CHUNK {
+        SubscriptionMode::Chunked
+    } else {
+        SubscriptionMode::Firehose
+    }
 }
 
 /// Whether the current subscription generation is unconfirmed past the
@@ -544,39 +677,60 @@ fn eose_overdue(pending: &HashSet<usize>, reqs_sent_at: Instant, now: Instant) -
         && now.duration_since(reqs_sent_at) >= Duration::from_secs(READ_TIMEOUT_SECS)
 }
 
-/// Send the subscription REQs for a tag set, chunked to REQ_TAG_CHUNK
-/// tags per filter under ids "push-0", "push-1", …. Returns how many
-/// subscriptions were opened, so a refresh can CLOSE them all.
-async fn send_reqs<S>(sink: &mut S, tags: &BTreeSet<String>, since: u64) -> Result<usize, ()>
-where
-    S: SinkExt<Message> + Unpin,
-{
+/// Enqueue the subscription REQs for a tag set. In chunked mode:
+/// REQ_TAG_CHUNK tags per `#t` filter under ids "push-g{gen}-0",
+/// "push-g{gen}-1", …, at most SUBS_PER_CONNECTION of them. In
+/// firehose mode (the union too large for that): a single kinds-only
+/// REQ, with the tag filtering done locally in handle_event. Returns
+/// how many subscriptions were opened, so a refresh can CLOSE them all
+/// and the session knows which EOSEs to expect.
+fn send_reqs(
+    out: &mpsc::Sender<Message>,
+    tags: &BTreeSet<String>,
+    since: u64,
+    generation: u64,
+) -> Result<usize, ()> {
+    if subscription_mode(tags.len()) == SubscriptionMode::Firehose {
+        let req = json!([
+            "REQ",
+            subscription_id(generation, 0),
+            {
+                "kinds": INBOX_KINDS,
+                "since": since,
+            }
+        ]);
+        enqueue_out(out, Message::Text(req.to_string()))?;
+        return Ok(1);
+    }
     let all: Vec<&String> = tags.iter().collect();
     let mut opened = 0;
     for (index, chunk) in all.chunks(REQ_TAG_CHUNK).enumerate() {
         let req = json!([
             "REQ",
-            subscription_id(index),
+            subscription_id(generation, index),
             {
                 "kinds": INBOX_KINDS,
                 "#t": chunk,
                 "since": since,
             }
         ]);
-        send_timed(sink, Message::Text(req.to_string())).await?;
+        enqueue_out(out, Message::Text(req.to_string()))?;
         opened = index + 1;
     }
     Ok(opened)
 }
 
-/// CLOSE every subscription the previous generation opened.
-async fn close_subscriptions<S>(sink: &mut S, open_subs: usize) -> Result<(), ()>
-where
-    S: SinkExt<Message> + Unpin,
-{
+/// CLOSE every subscription the given generation opened.
+fn close_subscriptions(
+    out: &mpsc::Sender<Message>,
+    generation: u64,
+    open_subs: usize,
+) -> Result<(), ()> {
     for index in 0..open_subs {
-        send_timed(sink, Message::Text(json!(["CLOSE", subscription_id(index)]).to_string()))
-            .await?;
+        enqueue_out(
+            out,
+            Message::Text(json!(["CLOSE", subscription_id(generation, index)]).to_string()),
+        )?;
     }
     Ok(())
 }
@@ -599,13 +753,15 @@ enum FrameCredit {
 
 /// Classify a text frame and dispatch what it carries; the returned
 /// FrameCredit is the caller's liveness accounting.
+#[allow(clippy::too_many_arguments)]
 fn handle_event(
     text: &str,
     relay_url: &str,
     tags: &BTreeSet<String>,
+    generation: u64,
     open_subs: usize,
     dispatch_tx: &mpsc::Sender<(String, String, String)>,
-    seen: &Arc<Mutex<SeenEvents>>,
+    seen: &mut SeenEvents,
     dropped_wakes: &mut u64,
 ) -> FrameCredit {
     let Ok(message) = serde_json::from_str::<Value>(text) else { return FrameCredit::None };
@@ -615,7 +771,7 @@ fn handle_event(
             let confirmed = parts
                 .get(1)
                 .and_then(Value::as_str)
-                .and_then(|id| our_subscription(id, open_subs));
+                .and_then(|id| our_subscription(id, generation, open_subs));
             return match confirmed {
                 Some(index) => FrameCredit::Eose(index),
                 None => FrameCredit::None,
@@ -625,7 +781,10 @@ fn handle_event(
         _ => return FrameCredit::None,
     }
     if parts.len() < 3
-        || parts[1].as_str().and_then(|id| our_subscription(id, open_subs)).is_none()
+        || parts[1]
+            .as_str()
+            .and_then(|id| our_subscription(id, generation, open_subs))
+            .is_none()
     {
         return FrameCredit::None;
     }
@@ -653,9 +812,12 @@ fn handle_event(
         let Some(pair) = entry.as_array() else { continue };
         if pair.len() >= 2 && pair[0].as_str() == Some("t") {
             if let Some(value) = pair[1].as_str() {
-                // Only tags this relay was asked about: a relay
-                // answering outside its filter doesn't get to wake
-                // arbitrary registered devices via another relay's tag.
+                // Only tags in the watched set — this is the check
+                // BOTH modes rest on. In chunked mode it stops a relay
+                // answering outside its filter from waking arbitrary
+                // registered devices via another relay's tag; in
+                // firehose mode it IS the filter, since the REQ named
+                // no tags at all.
                 if tags.contains(value) {
                     matched.insert(value);
                 }
@@ -668,25 +830,38 @@ fn handle_event(
     // Dedupe AFTER matching: only a matched event may consume an LRU
     // slot, so a relay streaming harvested event ids cannot evict the
     // ids of real events and re-trigger their pushes.
-    if !seen.lock().unwrap().insert(event_id) {
+    if seen.contains(event_id) {
         return FrameCredit::Event;
     }
+    let mut all_sent = true;
     for tag in matched {
         // try_send, never an awaited send: a full dispatch channel
         // must not park this read loop and starve the ping arm into a
-        // false-dead teardown. A dropped wake is re-covered by the
-        // next event for the tag plus the dispatcher's collapse — the
-        // signal is "look", not a queue of messages.
+        // false-dead teardown. A dropped wake is re-covered by a relay
+        // replay of the event (see below), by the next event for the
+        // tag, and by the dispatcher's collapse — the signal is
+        // "look", not a queue of messages.
         if dispatch_tx
             .try_send((tag.to_string(), relay_url.to_string(), event_id.to_string()))
             .is_err()
         {
+            all_sent = false;
             *dropped_wakes += 1;
             if *dropped_wakes == 1 || dropped_wakes.is_multiple_of(100) {
                 // Fixed line, count only: no tags, no URLs.
                 tracing::warn!(dropped = *dropped_wakes, "dispatch queue full; wake dropped");
             }
         }
+    }
+    // The composition that makes a dropped wake recoverable instead of
+    // permanently deduped: the event is marked seen only once EVERY
+    // matched tag was handed to the dispatcher. If any try_send
+    // failed, the id stays out of the LRU, so a relay replay of the
+    // same event retries it here — and the dispatcher's (event,
+    // device, tag) guard suppresses the tags that DID send, so the
+    // retry wakes only what the drop actually cost.
+    if all_sent {
+        seen.insert(event_id);
     }
     FrameCredit::Event
 }
