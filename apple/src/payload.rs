@@ -164,9 +164,10 @@ mod tests {
         assert_ne!(subscriptions_digest(&with_empty), subscriptions_digest(&[]));
     }
 
-    /// An absent token must not be interchangeable with an empty one at
-    /// the byte level — both encode as a zero-length field, which is
-    /// intentional and matches the client.
+    /// An absent token and an empty one ARE deliberately
+    /// interchangeable at the byte level — both encode as a zero-length
+    /// field, matching the client, which never distinguishes them
+    /// either.
     #[test]
     fn absent_and_empty_token_agree_with_the_client() {
         let digest = [0u8; 32];
