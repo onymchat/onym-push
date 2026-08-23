@@ -41,6 +41,7 @@ pub(crate) fn test_config() -> Config {
         max_tags_per_device: 4,
         max_relays_per_tag: 2,
         max_relays_per_device: 3,
+        max_relays_per_host: 3,
         max_relays_global: 3,
         min_interval_secs: 5,
         jitter_max_secs: 15,

@@ -231,4 +231,20 @@ mod tests {
             assert!(!status_invalidates_bearer(status), "{status}");
         }
     }
+
+    /// Two 403s inside the floor clear the bearer once: the first is
+    /// permitted, the second (and every one after, until the floor
+    /// passes) answers without touching the cache — a genuinely bad
+    /// key must not mint one JWT per failing push.
+    #[test]
+    fn two_403s_inside_the_floor_clear_the_bearer_once() {
+        let first = Instant::now();
+        assert!(remint_permitted(None, first));
+        // The first clear stamps `first`; a 403 a minute later — and
+        // one just short of the floor — must not clear again.
+        assert!(!remint_permitted(Some(first), first + Duration::from_secs(60)));
+        assert!(!remint_permitted(Some(first), first + REMINT_FLOOR - Duration::from_secs(1)));
+        // Once the floor has passed, the next 403 may clear again.
+        assert!(remint_permitted(Some(first), first + REMINT_FLOOR));
+    }
 }
