@@ -24,11 +24,21 @@ pub enum PushResult {
     Error(String),
 }
 
+/// Floor between forced bearer re-mints. A 403 clears the cached JWT
+/// so the retry mints a fresh one — but with a genuinely misconfigured
+/// key, clearing on EVERY failing send would mint one JWT per push and
+/// trip Apple's TooManyProviderTokenUpdates. Within this floor a 403
+/// is answered without touching the cache.
+const REMINT_FLOOR: Duration = Duration::from_secs(20 * 60);
+
 pub struct ApnsClient {
     client: reqwest::Client,
     /// Cached ES256 bearer, re-minted when older than 50 minutes
     /// (Apple accepts up to 60).
     token: Mutex<(String, Instant)>,
+    /// When a 403 last forced the cached bearer clear; the re-mint
+    /// floor is measured from here.
+    last_forced_remint: Mutex<Option<Instant>>,
     key_id: String,
     team_id: String,
     bundle_id: String,
@@ -57,6 +67,7 @@ impl ApnsClient {
         Ok(Some(Self {
             client,
             token: Mutex::new((String::new(), Instant::now())),
+            last_forced_remint: Mutex::new(None),
             key_id: config.apns_key_id.clone().unwrap(),
             team_id: config.apns_team_id.clone().unwrap(),
             bundle_id: config.apns_bundle_id.clone().unwrap(),
@@ -134,8 +145,15 @@ impl ApnsClient {
             // ExpiredProviderToken / InvalidProviderToken: without
             // this, the bad cached JWT would be re-served for up to 50
             // minutes of total delivery failure. Clearing it makes the
-            // retry mint a fresh one.
-            self.token.lock().unwrap().0.clear();
+            // retry mint a fresh one — but at most once per
+            // REMINT_FLOOR: a genuinely bad key must not mint one JWT
+            // per failing push. Inside the floor the 403 is reported
+            // (Retry) without touching the cache.
+            let mut last = self.last_forced_remint.lock().unwrap();
+            if remint_permitted(*last, Instant::now()) {
+                *last = Some(Instant::now());
+                self.token.lock().unwrap().0.clear();
+            }
         }
         match status {
             200 => PushResult::Success,
@@ -164,4 +182,15 @@ impl ApnsClient {
 /// A free function so the mapping is testable without a network.
 pub fn status_invalidates_bearer(status: u16) -> bool {
     status == 403
+}
+
+/// Whether a 403 may clear the cached bearer now, given when a 403
+/// last did: the first is always permitted, then not again inside
+/// REMINT_FLOOR. A free function so the floor is testable without a
+/// network.
+pub fn remint_permitted(last_forced: Option<Instant>, now: Instant) -> bool {
+    match last_forced {
+        None => true,
+        Some(last) => now.duration_since(last) >= REMINT_FLOOR,
+    }
 }

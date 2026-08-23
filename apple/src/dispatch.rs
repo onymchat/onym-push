@@ -47,6 +47,22 @@ use crate::crypto;
 /// the whole dispatcher behind its timeout.
 const MAX_IN_FLIGHT: usize = 16;
 
+/// rusqlite calls block the thread they run on; on the dispatcher's
+/// async loop that stalls every other arm of the select. Production
+/// runs a multi-thread runtime, where `block_in_place` hands the
+/// blocked slot to another worker; the current-thread runtime the
+/// tests use forbids `block_in_place`, so there the call runs inline
+/// (which is also harmless: the tests' in-memory store never waits).
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 /// A queued wake: which device, for which tag, seen on which relay,
 /// and whether this is already the one permitted retry.
 struct PendingPush {
@@ -162,7 +178,8 @@ impl Dispatcher {
         match completed.result {
             PushResult::Success => {
                 let now = time::OffsetDateTime::now_utc().unix_timestamp();
-                if let Err(e) = self.state.store.set_last_pushed(&push.device_id, &push.tag, now)
+                if let Err(e) =
+                    blocking(|| self.state.store.set_last_pushed(&push.device_id, &push.tag, now))
                 {
                     tracing::warn!(error = %e, "push bookkeeping failed");
                 }
@@ -170,7 +187,7 @@ impl Dispatcher {
             PushResult::Gone => {
                 // The token is dead at Apple; the registration is dead
                 // weight here. Delete and let the pool shrink.
-                match self.state.store.delete_device(&push.device_id) {
+                match blocking(|| self.state.store.delete_device(&push.device_id)) {
                     Ok(true) => self.state.registrations_changed.notify_waiters(),
                     Ok(false) => {}
                     Err(e) => tracing::warn!(error = %e, "gone-device delete failed"),
@@ -203,7 +220,8 @@ impl Dispatcher {
         queue: &mut DelayQueue<PendingPush>,
         pending: &mut HashSet<(String, String)>,
     ) {
-        let devices = match self.state.store.devices_for_tag_on_relay(tag, relay_url) {
+        let devices = match blocking(|| self.state.store.devices_for_tag_on_relay(tag, relay_url))
+        {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!(error = %e, "device lookup failed");
@@ -240,7 +258,7 @@ impl Dispatcher {
             return;
         }
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let last = self.state.store.last_pushed_at(&device_id, &tag).unwrap_or(0);
+        let last = blocking(|| self.state.store.last_pushed_at(&device_id, &tag)).unwrap_or(0);
         let floor = (last + self.state.config.min_interval_secs as i64 - now).max(0) as u64;
         let jitter = rand::thread_rng().gen_range(0..=self.state.config.jitter_max_secs);
         pending.insert(key);
@@ -257,11 +275,9 @@ impl Dispatcher {
     /// a push to a deleted registration. `None` means nothing to send.
     fn prepare(&self, push: &PendingPush) -> Option<(Arc<ApnsClient>, String, String)> {
         let apns = self.apns.as_ref()?;
-        let devices = match self
-            .state
-            .store
-            .devices_for_tag_on_relay(&push.tag, &push.relay_url)
-        {
+        let devices = match blocking(|| {
+            self.state.store.devices_for_tag_on_relay(&push.tag, &push.relay_url)
+        }) {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!(error = %e, "device lookup failed");
@@ -281,25 +297,48 @@ impl Dispatcher {
         Some((
             Arc::clone(apns),
             hex::encode(token),
-            self.collapse_id(&push.device_id, &push.tag),
+            self.collapse_id(&push.device_id, &push.tag, collapse_epoch(now_unix())),
         ))
     }
 
-    /// Stable per-(device, tag), opaque to Apple. HKDF-Expand as a
-    /// PRF: the storage key was extracted once (salt "onym-push") at
-    /// construction, and each (device, tag) gets its own expansion
-    /// under a domain-separating info — the raw AEAD key never doubles
-    /// as a MAC key. device_id (64 hex chars) and tag (16 hex chars)
-    /// are fixed-length, so the concatenation is injective.
-    fn collapse_id(&self, device_id: &str, tag: &str) -> String {
-        let mut info = Vec::with_capacity(11 + device_id.len() + tag.len());
+    /// Stable per-(device, tag) WITHIN one epoch, opaque to Apple.
+    /// HKDF-Expand as a PRF: the storage key was extracted once (salt
+    /// "onym-push") at construction, and each (device, tag, epoch)
+    /// gets its own expansion under a domain-separating info — the raw
+    /// AEAD key never doubles as a MAC key. device_id (64 hex chars)
+    /// and tag (16 hex chars) are fixed-length and the epoch is a
+    /// fixed 8 bytes, so the concatenation is injective.
+    ///
+    /// The epoch (a day counter) is mixed in because a permanently
+    /// stable collapse id would hand Apple a durable per-conversation
+    /// identifier: every push for one (device, tag), forever, under
+    /// one label. Rotating daily bounds that linkage to a day-sized
+    /// window. The trade, taken deliberately: an undelivered push
+    /// straddling an epoch boundary no longer collapses with the next
+    /// day's — at most one extra notification per conversation per
+    /// day. The epoch is a parameter so tests can pin it.
+    fn collapse_id(&self, device_id: &str, tag: &str, epoch: u64) -> String {
+        let mut info = Vec::with_capacity(19 + device_id.len() + tag.len());
         info.extend_from_slice(b"collapse-id");
         info.extend_from_slice(device_id.as_bytes());
         info.extend_from_slice(tag.as_bytes());
+        info.extend_from_slice(&epoch.to_be_bytes());
         let mut out = [0u8; 32];
         self.collapse_kdf
             .expand(&info, &mut out)
             .expect("32 bytes is a valid HKDF-SHA256 output length");
         hex::encode(out)[..16].to_string()
     }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// The coarse epoch mixed into collapse-id derivation: a day counter.
+fn collapse_epoch(unix_now: u64) -> u64 {
+    unix_now / 86_400
 }
