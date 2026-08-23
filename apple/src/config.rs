@@ -84,6 +84,16 @@ pub struct Config {
     /// Upper bound of the uniform random delay before each push,
     /// seconds. Jitter is the defense against inferring co-membership
     /// from devices that are always notified in the same instant.
+    ///
+    /// The default is 3, down from 15, and the trade is deliberate: at
+    /// 15 the wake could land most of a minute after the message, long
+    /// enough that a user who sent it and then pocketed the phone gets
+    /// buzzed by their own message from a screen they already closed.
+    /// Two group members are now woken up to 6s apart rather than 30s,
+    /// so the decorrelation this buys is weaker — real against an
+    /// observer sampling coarsely, thin against one timing to the
+    /// second. Operators wanting the old spread set
+    /// PUSH_JITTER_MAX_SECS.
     // Consumed by the watcher/dispatch stage of the stack.
     #[allow(dead_code)]
     pub jitter_max_secs: u64,
@@ -163,7 +173,7 @@ impl Config {
             max_relays_global: limits.max_relays_global,
             register_rate_limit_per_min: limits.register_rate_limit_per_min,
             min_interval_secs: parse_or("PUSH_MIN_INTERVAL_SECS", 30)?,
-            jitter_max_secs: parse_or("PUSH_JITTER_MAX_SECS", 15)?,
+            jitter_max_secs: parse_or("PUSH_JITTER_MAX_SECS", 3)?,
             stale_days: limits.stale_days,
             session_max_skew_secs: limits.session_max_skew_secs,
         })
@@ -235,7 +245,9 @@ Optional:
                                 per-source limits at the edge if needed.
   PUSH_MIN_INTERVAL_SECS        Floor between push attempts to one (device, tag)
                                 (default: 30)
-  PUSH_JITTER_MAX_SECS          Random delay bound before each push (default: 15)
+  PUSH_JITTER_MAX_SECS          Random delay bound before each push (default: 3).
+                                Raise it to widen the spread between two
+                                members of one group at the cost of a later wake.
   PUSH_STALE_DAYS               Drop registrations not refreshed for this many
                                 days (default: 60)
   PUSH_SESSION_MAX_SKEW_SECS    Freshness window for signed session timestamps
