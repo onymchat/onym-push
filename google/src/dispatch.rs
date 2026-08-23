@@ -1001,6 +1001,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn unregistering_mid_delay_cancels_the_wake() {
         let (state, tx, wakes) = setup(vec![]);
+        // Pin a nonzero floor: a freshly stamped attempt makes the
+        // wake wait min_interval (5s), so a zero-jitter draw cannot
+        // fire the push before the delete below runs. Without this
+        // the test raced the jitter and failed one run in sixteen.
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        state.store.set_last_pushed("dev1", "tag-a", now).unwrap();
         send(&tx, "tag-a", RELAY_A).await;
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         state.store.delete_device("dev1").unwrap();

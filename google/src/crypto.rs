@@ -209,6 +209,15 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir()
             .join(format!("onym-push-google-keys-{}", uuid::Uuid::new_v4()));
+        // Drop guard: a failing assertion below must not leak the
+        // temp directory — cleanup runs on unwind too.
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
         let (_, public_first) = load_or_create_keypair(&dir).unwrap();
         let storage_first = load_or_create_storage_key(&dir).unwrap();
         assert_eq!(
@@ -227,7 +236,6 @@ mod tests {
         let (_, public_again) = load_or_create_keypair(&dir).unwrap();
         assert_eq!(public_again.as_bytes(), public_first.as_bytes());
         assert_eq!(load_or_create_storage_key(&dir).unwrap(), storage_first);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

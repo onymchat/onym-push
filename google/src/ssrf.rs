@@ -71,26 +71,47 @@ pub fn relay_host(normalized: &str) -> &str {
 
 /// Test seam for the resolver: tests must not depend on the network,
 /// and the caps/ordering tests need to observe WHICH names were
-/// looked up (and how often) without a real lookup happening. When
-/// installed, hosts in `public_hosts` resolve to one public address;
-/// every other host fails as unresolvable. Thread-local because
-/// `#[tokio::test]` runs on a current-thread runtime.
+/// looked up (and how often) without a real lookup happening. The
+/// stub replaces ONLY the lookup — it returns addresses, and the
+/// caller's `is_global` filter still judges them, so the load-bearing
+/// refusal ("resolves to a private address") stays on the tested path
+/// even under the stub. Hosts not installed fail as unresolvable.
+/// Thread-local because `#[tokio::test]` runs on a current-thread
+/// runtime.
 #[cfg(test)]
 pub(crate) mod stub_resolver {
     use std::cell::RefCell;
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
+    use std::net::IpAddr;
+
+    /// Installed answers by host, plus the lookups seen since install.
+    type StubState = (BTreeMap<String, Vec<IpAddr>>, Vec<String>);
 
     thread_local! {
-        static STUB: RefCell<Option<(BTreeSet<String>, Vec<String>)>> =
-            const { RefCell::new(None) };
+        static STUB: RefCell<Option<StubState>> = const { RefCell::new(None) };
     }
 
-    /// Install the stub with the set of hosts that should resolve
-    /// publicly. Clears any recorded lookups.
+    /// A stand-in globally routable address (example.com's).
+    pub const PUBLIC_ADDR: IpAddr =
+        IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
+
+    /// Install the stub with the set of hosts that should resolve to
+    /// one public address. Clears any recorded lookups.
     pub fn install(public_hosts: &[&str]) {
+        let entries: Vec<(&str, Vec<IpAddr>)> =
+            public_hosts.iter().map(|h| (*h, vec![PUBLIC_ADDR])).collect();
+        install_with(&entries);
+    }
+
+    /// Install the stub with explicit addresses per host — how a test
+    /// makes a name resolve to a private address and proves the
+    /// `is_global` filter refuses it. Clears any recorded lookups.
+    pub fn install_with(entries: &[(&str, Vec<IpAddr>)]) {
         STUB.with(|stub| {
-            *stub.borrow_mut() =
-                Some((public_hosts.iter().map(|h| h.to_string()).collect(), Vec::new()));
+            *stub.borrow_mut() = Some((
+                entries.iter().map(|(h, addrs)| (h.to_string(), addrs.clone())).collect(),
+                Vec::new(),
+            ));
         });
     }
 
@@ -101,16 +122,18 @@ pub(crate) mod stub_resolver {
         })
     }
 
-    /// `None` when no stub is installed (the real resolver runs).
-    pub(super) fn resolve(host: &str) -> Option<Result<Vec<std::net::IpAddr>, String>> {
+    /// The stubbed LOOKUP result alone — no verdict: the caller falls
+    /// through to the same empty-answer and `is_global` checks the
+    /// real resolver's answers face. `None` when no stub is installed
+    /// (the real resolver runs).
+    pub(super) fn resolve(host: &str) -> Option<Result<Vec<IpAddr>, String>> {
         STUB.with(|stub| {
             let mut stub = stub.borrow_mut();
-            let (public_hosts, seen) = stub.as_mut()?;
+            let (hosts, seen) = stub.as_mut()?;
             seen.push(host.to_string());
-            Some(if public_hosts.contains(host) {
-                Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))])
-            } else {
-                Err(format!("{host}: does not resolve"))
+            Some(match hosts.get(host) {
+                Some(addrs) => Ok(addrs.clone()),
+                None => Err(format!("{host}: does not resolve")),
             })
         })
     }
@@ -124,22 +147,7 @@ pub async fn resolves_publicly(normalized: &str) -> Result<Vec<IpAddr>, String> 
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .ok_or_else(|| format!("{normalized:?} is not a normalized relay URL"))?;
-    #[cfg(test)]
-    if let Some(stubbed) = stub_resolver::resolve(&host) {
-        return stubbed;
-    }
-    // A resolver that hangs must not hang the request handler with it:
-    // an unbounded lookup times out as a failure after five seconds.
-    let lookup = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::net::lookup_host((host.as_str(), 443)),
-    )
-    .await
-    .map_err(|_| format!("{host}: did not resolve within 5s"))?;
-    let addrs: Vec<IpAddr> = lookup
-        .map_err(|e| format!("{host}: does not resolve: {e}"))?
-        .map(|sa| sa.ip())
-        .collect();
+    let addrs = lookup_addrs(&host).await?;
     if addrs.is_empty() {
         return Err(format!("{host}: resolves to no addresses"));
     }
@@ -151,6 +159,29 @@ pub async fn resolves_publicly(normalized: &str) -> Result<Vec<IpAddr>, String> 
         }
     }
     Ok(addrs)
+}
+
+/// The lookup alone — stub or real DNS — with no judgement attached:
+/// [`resolves_publicly`] applies the empty-answer and `is_global`
+/// checks to whatever this returns, so tests exercising the stub still
+/// exercise the filter.
+async fn lookup_addrs(host: &str) -> Result<Vec<IpAddr>, String> {
+    #[cfg(test)]
+    if let Some(stubbed) = stub_resolver::resolve(host) {
+        return stubbed;
+    }
+    // A resolver that hangs must not hang the request handler with it:
+    // an unbounded lookup times out as a failure after five seconds.
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((host, 443)),
+    )
+    .await
+    .map_err(|_| format!("{host}: did not resolve within 5s"))?;
+    Ok(lookup
+        .map_err(|e| format!("{host}: does not resolve: {e}"))?
+        .map(|sa| sa.ip())
+        .collect())
 }
 
 /// Globally routable, by exclusion of everything an internal network

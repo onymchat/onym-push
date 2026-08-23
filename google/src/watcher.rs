@@ -615,7 +615,12 @@ fn unix_now() -> u64 {
 /// to the moment coverage was lost on a reconnect, never farther back
 /// than MAX_LOOKBACK_SECS.
 fn since_for(coverage_lost_at: Option<u64>) -> u64 {
-    let now = unix_now();
+    since_for_at(coverage_lost_at, unix_now())
+}
+
+/// The arithmetic behind [`since_for`] with the clock injected, so the
+/// test cannot straddle a second boundary between two readings.
+fn since_for_at(coverage_lost_at: Option<u64>, now: u64) -> u64 {
     let mut since = now.saturating_sub(60);
     if let Some(lost_at) = coverage_lost_at {
         since = since.min(lost_at);
@@ -1169,13 +1174,15 @@ mod tests {
     /// farther back than the lookback cap.
     #[test]
     fn since_covers_the_disconnect_gap_up_to_the_cap() {
+        // One injected clock reading: two live unix_now() calls could
+        // straddle a second boundary and put the arithmetic off by one.
         let now = unix_now();
         // Live path: one minute back.
-        assert!(now - since_for(None) >= 60 && now - since_for(None) <= 61);
+        assert_eq!(since_for_at(None, now), now - 60);
         // Short gap: reach back to the disconnect.
-        assert_eq!(since_for(Some(now - 300)), now - 300);
+        assert_eq!(since_for_at(Some(now - 300), now), now - 300);
         // A gap longer than the cap is truncated, not replayed.
-        assert!(since_for(Some(now - 100_000)) >= now - MAX_LOOKBACK_SECS - 1);
+        assert_eq!(since_for_at(Some(now - 100_000), now), now - MAX_LOOKBACK_SECS);
     }
 
     fn event(id: &str, tags: &[&str]) -> String {
@@ -1286,10 +1293,11 @@ mod tests {
     }
 
     /// Liveness credit goes only to frames that prove the relay is
-    /// serving us. NOTICE spam (and every other well-formed non-answer)
-    /// earns nothing — a relay must not satisfy the read timeout
-    /// forever on garbage; EVENTs on our subscriptions and EOSE
-    /// confirmations earn credit whether or not they dispatch.
+    /// serving us. NOTICE spam, off-kind EVENTs, and every other
+    /// well-formed non-answer earn nothing — a relay must not satisfy
+    /// the read timeout forever on garbage; inbox-kind EVENTs on our
+    /// subscriptions and EOSE confirmations earn credit whether or not
+    /// a tag matches (in firehose mode most honest frames won't).
     #[tokio::test]
     async fn liveness_credit_is_earned_only_by_meaningful_frames() {
         let (tx, _rx) = mpsc::channel(16);
@@ -1329,6 +1337,11 @@ mod tests {
             r#"["EVENT","push-g1-0",{"id":"e9","kind":34113,"tags":[["t","aa"]]}]"#,
             r#"["EVENT","push-g0-0"]"#,
             r#"["EVENT","push-g0-0",{"kind":34113,"tags":[["t","aa"]]}]"#,
+            // Off-kind EVENTs on our subscription: every REQ is
+            // kinds-filtered, so these prove nothing — post-EOSE a
+            // relay must not hold the socket open forever on them.
+            r#"["EVENT","push-g0-0",{"id":"k1","kind":1,"tags":[["t","aa"]]}]"#,
+            r#"["EVENT","push-g0-0",{"id":"k2","tags":[["t","aa"]]}]"#,
         ] {
             assert_eq!(
                 handle_event(none, RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
@@ -1340,7 +1353,9 @@ mod tests {
 
     /// The REQ filter asks for the inbox kinds, but the filter is a
     /// request, not a guarantee: an event of any other kind must not
-    /// dispatch, however well its tags match.
+    /// dispatch, however well its tags match — and earns no liveness
+    /// credit either, since a kinds-filtered REQ honestly served never
+    /// yields one.
     #[tokio::test]
     async fn a_wrong_kind_event_does_not_dispatch() {
         let (tx, mut rx) = mpsc::channel(16);
@@ -1352,7 +1367,11 @@ mod tests {
             r#"["EVENT","push-g0-0",{"id":"w2","kind":30023,"tags":[["t","aa"]]}]"#,
             r#"["EVENT","push-g0-0",{"id":"w3","tags":[["t","aa"]]}]"#, // no kind at all
         ] {
-            handle_event(wrong, RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+            assert_eq!(
+                handle_event(wrong, RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
+                FrameCredit::None,
+                "{wrong}"
+            );
         }
         assert!(rx.try_recv().is_err());
         // The same tag on a real inbox kind still dispatches — and the

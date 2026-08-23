@@ -970,6 +970,10 @@ mod tests {
     #[tokio::test]
     async fn the_per_tag_relay_cap_counts_across_split_entries() {
         let state = testutil::make_state(testutil::test_config());
+        // An empty stub, like the neighbouring ordering tests: the
+        // refusal must not silently start depending on the network if
+        // the cap-before-DNS ordering ever changes.
+        crate::ssrf::stub_resolver::install(&[]);
         let user = TestUser::new(1);
         let relays: Vec<String> =
             (1..=4).map(|i| format!("wss://r{i}.example.com")).collect();
@@ -980,6 +984,10 @@ mod tests {
         let (status, answer) = call(&state, "/v1/register", body).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         assert_eq!(answer["error"], "capacity");
+        assert!(
+            crate::ssrf::stub_resolver::lookups().is_empty(),
+            "the refusal must cost no DNS"
+        );
     }
 
     /// A transient refusal must not burn the single-use session —
@@ -1284,6 +1292,66 @@ mod tests {
             vec!["relay.example.com".to_string()],
             "one host, one lookup"
         );
+    }
+
+    /// The load-bearing SSRF refusal, wired end to end: a relay whose
+    /// name RESOLVES — but to a private address — is refused through
+    /// POST /v1/register. The stub replaces only the lookup; the
+    /// `is_global` filter this test exists to protect runs on the
+    /// stubbed answer, so deleting that filter fails this test.
+    #[tokio::test]
+    async fn a_relay_resolving_to_a_private_address_is_refused() {
+        use std::net::IpAddr;
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        for private in ["169.254.169.254", "10.0.0.5", "::1"] {
+            let addr: IpAddr = private.parse().unwrap();
+            crate::ssrf::stub_resolver::install_with(&[("relay.example.com", vec![addr])]);
+            let body = register_body(&state, &user, &[(TAG, &["wss://relay.example.com"])]).await;
+            let (status, answer) = call(&state, "/v1/register", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{private}: {answer}");
+            assert_eq!(answer["error"], "relay_invalid", "{private}");
+            assert_eq!(
+                crate::ssrf::stub_resolver::lookups(),
+                vec!["relay.example.com".to_string()],
+                "{private}: the refusal must come from the address check, after one lookup"
+            );
+        }
+        // One private address among public ones is still a refusal:
+        // every resolved address must be global.
+        crate::ssrf::stub_resolver::install_with(&[(
+            "relay.example.com",
+            vec![
+                crate::ssrf::stub_resolver::PUBLIC_ADDR,
+                "192.168.1.1".parse().unwrap(),
+            ],
+        )]);
+        let body = register_body(&state, &user, &[(TAG, &["wss://relay.example.com"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"], "relay_invalid");
+        // The same wiring passes a genuinely public answer — proving
+        // the refusals above came from the addresses, not the stub.
+        crate::ssrf::stub_resolver::install_with(&[(
+            "relay.example.com",
+            vec![crate::ssrf::stub_resolver::PUBLIC_ADDR],
+        )]);
+        let body = register_body(&state, &user, &[(TAG, &["wss://relay.example.com"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// A name resolving to NO addresses is refused too — the empty
+    /// answer must not slip past a filter that refuses nothing.
+    #[tokio::test]
+    async fn a_relay_resolving_to_no_addresses_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        crate::ssrf::stub_resolver::install_with(&[("relay.example.com", vec![])]);
+        let body = register_body(&state, &user, &[(TAG, &["wss://relay.example.com"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"], "relay_invalid");
     }
 
     /// The fixed-window limiter: the window admits its budget, refuses
