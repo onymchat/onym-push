@@ -52,9 +52,14 @@ hygiene against buggy clients, **not** a security bound — with one exception:
 the per-device distinct-relay cap (`PUSH_MAX_RELAYS_PER_DEVICE`, default 8,
 validated at boot to never exceed the global cap) does bound what any *single*
 registration can add to the pool, so filling it takes many fabricated devices
-rather than one request. Both it and the global cap count distinct relay
-**hosts**, not URLs — many paths on one host are one host's worth of pool, so a
-path-per-registration cannot amplify one host across the budget. The actual
+rather than one request. Each cap is denominated in the unit it actually
+bounds: the global cap (`PUSH_MAX_RELAYS_GLOBAL`, default 50) counts distinct
+**URLs**, because the watcher holds one WebSocket per URL — it is the real
+socket bound; the per-host cap (`PUSH_MAX_RELAYS_PER_HOST`, default 4) bounds
+how many distinct URLs one host may accumulate across all devices, so a host
+cannot amplify itself across the budget by minting paths; the per-device cap
+counts distinct **hosts**. The arithmetic nests: one device ≤ 8 hosts × ≤ 4
+URLs/host = ≤ 32 URLs, inside a global pool of ≤ 50 URLs. The actual
 security bound remains the global relay cap plus required attestation: filling
 the pool takes at least one genuine Apple device, and the pool can never exceed
 its configured size. A

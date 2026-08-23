@@ -56,12 +56,13 @@ pub fn normalize_relay_url(raw: &str) -> Result<String, String> {
     Ok(format!("wss://{host}{path}"))
 }
 
-/// The host of a URL [`normalize_relay_url`] produced. Capacity
-/// accounting counts relays by HOST, not by full URL: paths are
-/// genuinely different WebSocket endpoints to dial (subscriptions and
-/// the watcher keep the full URL), but for the caps `wss://a.com/1`
-/// through `wss://a.com/50` are one host's worth of pool, not fifty —
-/// counting URLs would let a single host amplify itself across the
+/// The host of a URL [`normalize_relay_url`] produced. Two of the
+/// capacity caps are host-keyed and group URLs through this: the
+/// per-device cap counts distinct hosts a device may name, and the
+/// per-host cap bounds how many distinct URLs any one host may
+/// accumulate — `wss://a.com/1` through `wss://a.com/50` are fifty
+/// sockets against the URL-denominated global cap, but this grouping
+/// is what stops one host minting paths to amplify itself across the
 /// whole global budget.
 pub fn relay_host(normalized: &str) -> &str {
     let rest = normalized.strip_prefix("wss://").unwrap_or(normalized);

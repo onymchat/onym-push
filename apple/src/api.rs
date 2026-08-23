@@ -201,6 +201,7 @@ async fn register(
         &request.signature,
         now.unix_timestamp() - state.config.session_max_skew_secs * 2,
         state.config.max_relays_per_device,
+        state.config.max_relays_per_host,
         state.config.max_relays_global,
         &state.config.default_relay,
     )?;

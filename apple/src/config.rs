@@ -42,9 +42,11 @@ pub struct Config {
     /// slash.
     pub default_relay: String,
 
-    /// Per-device and global caps on what a registration may ask for.
-    /// The global relay cap bounds how many outbound WebSockets this
-    /// service will ever hold.
+    /// Per-device, per-host, and global caps on what a registration
+    /// may ask for. The watcher holds one outbound WebSocket per
+    /// distinct registered URL, so the URL-denominated global cap
+    /// bounds how many outbound WebSockets this service will ever hold
+    /// — that sentence is only true because the cap counts URLs.
     pub max_tags_per_device: usize,
     pub max_relays_per_tag: usize,
     /// Distinct third-party relay HOSTS one device may hold at once.
@@ -55,6 +57,15 @@ pub struct Config {
     /// in a single request. Must not exceed `max_relays_global`;
     /// validated at boot.
     pub max_relays_per_device: usize,
+    /// Distinct URLs any single HOST may accumulate across all
+    /// devices. Paths are genuinely different WebSocket endpoints (so
+    /// they each cost a socket against the global URL cap), but
+    /// without this cap one host could mint paths and amplify itself
+    /// across the whole global budget. The arithmetic: one device may
+    /// name ≤ `max_relays_per_device` hosts × ≤ this many URLs each
+    /// (8 × 4 = 32 URLs by default), inside a global pool of
+    /// `max_relays_global` (50) URLs.
+    pub max_relays_per_host: usize,
     pub max_relays_global: usize,
 
     /// Floor between two pushes to the same (device, tag), seconds.
@@ -100,6 +111,7 @@ impl Config {
             .map_err(|e| format!("PUSH_DEFAULT_RELAY is not a valid relay URL — {e}"))?;
 
         let max_relays_per_device = parse_or("PUSH_MAX_RELAYS_PER_DEVICE", 8)?;
+        let max_relays_per_host = parse_or("PUSH_MAX_RELAYS_PER_HOST", 4)?;
         let max_relays_global = parse_or("PUSH_MAX_RELAYS_GLOBAL", 50)?;
         validate_relay_caps(max_relays_per_device, max_relays_global)?;
 
@@ -121,6 +133,7 @@ impl Config {
             max_tags_per_device: parse_or("PUSH_MAX_TAGS_PER_DEVICE", 16)?,
             max_relays_per_tag: parse_or("PUSH_MAX_RELAYS_PER_TAG", 4)?,
             max_relays_per_device,
+            max_relays_per_host,
             max_relays_global,
             min_interval_secs: parse_or("PUSH_MIN_INTERVAL_SECS", 5)?,
             jitter_max_secs: parse_or("PUSH_JITTER_MAX_SECS", 15)?,
@@ -176,8 +189,14 @@ Optional:
                                 hold (default: 8). Bounds a single device's
                                 contribution to the global pool; must not
                                 exceed PUSH_MAX_RELAYS_GLOBAL.
-  PUSH_MAX_RELAYS_GLOBAL        Distinct third-party relay hosts watched at
-                                once (default: 50)
+  PUSH_MAX_RELAYS_PER_HOST      Distinct relay URLs one host may accumulate
+                                across all devices (default: 4). Stops one
+                                host amplifying itself across the pool by
+                                minting paths. One device: <= 8 hosts x <= 4
+                                URLs/host = <= 32 URLs.
+  PUSH_MAX_RELAYS_GLOBAL        Distinct third-party relay URLs watched at
+                                once (default: 50). One WebSocket per URL, so
+                                this is the outbound socket bound.
   PUSH_MIN_INTERVAL_SECS        Floor between pushes to one (device, tag)
                                 (default: 5)
   PUSH_JITTER_MAX_SECS          Random delay bound before each push (default: 15)
