@@ -253,7 +253,10 @@ impl Store {
         Ok(map)
     }
 
-    /// Distinct relays currently watched, for the global cap.
+    /// Distinct relays currently watched. The cap itself is enforced
+    /// inside `upsert_registration`'s transaction; this query remains
+    /// for tests asserting the pool's exact content.
+    #[cfg(test)]
     pub fn distinct_relays(&self) -> Result<BTreeSet<String>, Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT DISTINCT relay_url FROM subscriptions")?;
