@@ -19,8 +19,10 @@ pub enum PushResult {
     /// be deleted.
     Gone,
     /// A transient refusal (throttling, service unavailable): worth
-    /// one short-delay retry, never a tight loop.
-    Retry(String),
+    /// one short-delay retry, never a tight loop. Carries the server's
+    /// Retry-After as a duration when it sent one in seconds form —
+    /// the scheduler honors it as a lower bound on the retry delay.
+    Retry(String, Option<std::time::Duration>),
     Error(String),
 }
 
@@ -141,6 +143,12 @@ impl ApnsClient {
             Err(e) => return PushResult::Error(format!("APNs unreachable: {e}")),
         };
         let status = response.status().as_u16();
+        let retry_after = parse_retry_after(
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+        );
         if status_invalidates_bearer(status) {
             // ExpiredProviderToken / InvalidProviderToken: without
             // this, the bad cached JWT would be re-served for up to 50
@@ -160,13 +168,14 @@ impl ApnsClient {
             410 => PushResult::Gone,
             403 => {
                 let body = response.text().await.unwrap_or_default();
-                PushResult::Retry(format!(
-                    "APNs 403 (provider token rejected; cache cleared): {body}"
-                ))
+                PushResult::Retry(
+                    format!("APNs 403 (provider token rejected; cache cleared): {body}"),
+                    retry_after,
+                )
             }
             429 | 503 => {
                 let body = response.text().await.unwrap_or_default();
-                PushResult::Retry(format!("APNs {status}: {body}"))
+                PushResult::Retry(format!("APNs {status}: {body}"), retry_after)
             }
             _ => {
                 let body = response.text().await.unwrap_or_default();
@@ -174,6 +183,15 @@ impl ApnsClient {
             }
         }
     }
+}
+
+/// Parse a Retry-After header in its delta-seconds form. The http-date
+/// form — and any other unparseable value — is treated as absent
+/// rather than guessed at: the retry then runs on the normal
+/// floor-and-jitter schedule, which is always a safe answer. A free
+/// function so the parsing is testable without a network.
+pub fn parse_retry_after(value: Option<&str>) -> Option<std::time::Duration> {
+    value?.trim().parse::<u64>().ok().map(std::time::Duration::from_secs)
 }
 
 /// Whether an APNs status means the cached provider JWT is bad and

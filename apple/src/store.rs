@@ -300,6 +300,15 @@ impl Store {
     }
 
     // ─── Push bookkeeping ────────────────────────────────────────────
+    //
+    // Naming note: `last_pushed_at` (column and methods) records the
+    // last push ATTEMPT that reached the provider — success, refusal,
+    // or error alike — not the last delivered push. The min-interval
+    // floor meters attempts: a token the provider keeps refusing
+    // without a 410 must not sit at floor zero and earn one outbound
+    // request per relay event. (The column name predates that
+    // semantic; renaming it would ripple through the schema created on
+    // the registration branch, so the comment carries the truth.)
 
     // Consumed by the dispatch stage of the stack.
     #[allow(dead_code)]
