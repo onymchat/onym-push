@@ -733,19 +733,40 @@ mod tests {
         let state = testutil::make_state(testutil::test_config());
         // Fill the current window by hand rather than looping 600
         // requests through the router.
-        *state.challenge_window.lock().unwrap() =
-            (OffsetDateTime::now_utc(), MAX_CHALLENGES_PER_MINUTE);
+        let budget = state.config.challenge_rate_limit_per_min;
+        *state.challenge_window.lock().unwrap() = (OffsetDateTime::now_utc(), budget);
         let (status, answer) =
             call(&state, "/v1/challenge", json!({ "purpose": "register" })).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{answer}");
         assert_eq!(answer["error"], "capacity");
         // A window that has aged out resets.
-        *state.challenge_window.lock().unwrap() = (
-            OffsetDateTime::now_utc() - time::Duration::minutes(2),
-            MAX_CHALLENGES_PER_MINUTE,
-        );
+        *state.challenge_window.lock().unwrap() =
+            (OffsetDateTime::now_utc() - time::Duration::minutes(2), budget);
         let (status, _) = call(&state, "/v1/challenge", json!({ "purpose": "register" })).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A panic while the challenge window is held must not turn into
+    /// a 500 for every /v1/challenge after it — that would brick
+    /// register AND unregister, since both sessions start with a
+    /// challenge. Same shape as the store's poisoned-lock test.
+    #[tokio::test]
+    async fn a_poisoned_challenge_window_recovers() {
+        let state = testutil::make_state(testutil::test_config());
+        let result = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = state.challenge_window.lock().unwrap();
+                    panic!("a request panics while holding the challenge window");
+                })
+                .join()
+        });
+        assert!(result.is_err(), "the panic must have happened");
+        // The mutex is now poisoned; issuance still answers 200.
+        let (status, answer) =
+            call(&state, "/v1/challenge", json!({ "purpose": "register" })).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(answer["challenge"].is_string());
     }
 
     /// The outstanding-rows ceiling holds even with a fresh window.

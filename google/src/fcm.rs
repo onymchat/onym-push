@@ -248,6 +248,24 @@ mod tests {
         assert!(is_error(classify_response(400, r#"{"error":{"status":"INVALID_ARGUMENT"}}"#, None)));
     }
 
+    /// The substring fallback is scoped to client-error statuses: a
+    /// 503 or 429 whose body happens to carry the words — a
+    /// load-balancer error page, a wrapped upstream error — must earn
+    /// a retry, never delete a live registration. Alongside, the two
+    /// verdicts that DO delete: a 404, and FCM's own UNREGISTERED
+    /// errorCode in the documented shape.
+    #[test]
+    fn transient_statuses_never_delete_on_body_text_alone() {
+        assert!(is_retry(classify_response(503, "upstream NOT_FOUND: no healthy backend", None)));
+        assert!(is_retry(classify_response(429, "quota shard UNREGISTERED, slow down", None)));
+        assert!(is_retry(classify_response(500, "NOT_FOUND", None)));
+        // The contrast: a real 404 and a real errorCode still delete.
+        assert!(is_gone(classify_response(404, "", None)));
+        let body = r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[
+            {"errorCode":"UNREGISTERED"}]}}"#;
+        assert!(is_gone(classify_response(400, body, None)));
+    }
+
     #[test]
     fn throttling_and_server_errors_earn_a_retry() {
         for status in [429u16, 500, 502, 503] {

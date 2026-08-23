@@ -42,6 +42,7 @@ pub(crate) fn test_config() -> Config {
         max_relays_per_host: 3,
         max_relays_global: 3,
         register_rate_limit_per_min: 1000,
+        challenge_rate_limit_per_min: 600,
         min_interval_secs: 5,
         jitter_max_secs: 15,
         stale_days: 60,
