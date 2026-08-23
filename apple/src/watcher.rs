@@ -940,38 +940,31 @@ mod tests {
 
     use super::*;
 
-    /// Captures everything "sent" over the fake relay socket.
-    #[derive(Default)]
-    struct VecSink(Vec<String>);
-
-    impl Sink<Message> for VecSink {
-        type Error = Infallible;
-        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-            Poll::Ready(Ok(()))
-        }
-        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Infallible> {
-            if let Message::Text(text) = item {
-                self.0.push(text);
+    /// Drain every frame currently sitting in the writer's outbox.
+    fn drain(outbox: &mut mpsc::Receiver<Message>) -> Vec<String> {
+        let mut frames = Vec::new();
+        while let Ok(message) = outbox.try_recv() {
+            if let Message::Text(text) = message {
+                frames.push(text);
             }
-            Ok(())
         }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-            Poll::Ready(Ok(()))
-        }
-        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-            Poll::Ready(Ok(()))
-        }
+        frames
+    }
+
+    fn outbox() -> (mpsc::Sender<Message>, mpsc::Receiver<Message>) {
+        mpsc::channel(OUTBOX_CAPACITY)
     }
 
     #[tokio::test]
     async fn the_req_carries_kinds_tags_and_a_since_bound() {
-        let mut sink = VecSink::default();
+        let (out, mut rx) = outbox();
         let tags: BTreeSet<String> = ["aa".to_string(), "bb".to_string()].into();
-        assert_eq!(send_reqs(&mut sink, &tags, since_for(None)).await.unwrap(), 1);
+        assert_eq!(send_reqs(&out, &tags, since_for(None), 0).unwrap(), 1);
 
-        let sent: Value = serde_json::from_str(&sink.0[0]).unwrap();
+        let frames = drain(&mut rx);
+        let sent: Value = serde_json::from_str(&frames[0]).unwrap();
         assert_eq!(sent[0], "REQ");
-        assert_eq!(sent[1], "push-0");
+        assert_eq!(sent[1], "push-g0-0");
         let filter = &sent[2];
         assert_eq!(filter["kinds"], serde_json::json!([34113, 24113]));
         assert_eq!(filter["#t"], serde_json::json!(["aa", "bb"]));
@@ -987,17 +980,18 @@ mod tests {
     /// covering the whole set — and a refresh CLOSEs every one.
     #[tokio::test]
     async fn a_large_tag_set_is_chunked_across_subscriptions() {
-        let mut sink = VecSink::default();
+        let (out, mut rx) = outbox();
         let tags: BTreeSet<String> = (0..45).map(|i| format!("tag{i:02}")).collect();
-        let opened = send_reqs(&mut sink, &tags, since_for(None)).await.unwrap();
+        let opened = send_reqs(&out, &tags, since_for(None), 0).unwrap();
         assert_eq!(opened, 3);
-        assert_eq!(sink.0.len(), 3);
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 3);
 
         let mut covered: BTreeSet<String> = BTreeSet::new();
-        for (index, raw) in sink.0.iter().enumerate() {
+        for (index, raw) in frames.iter().enumerate() {
             let sent: Value = serde_json::from_str(raw).unwrap();
             assert_eq!(sent[0], "REQ");
-            assert_eq!(sent[1], format!("push-{index}").as_str());
+            assert_eq!(sent[1], format!("push-g0-{index}").as_str());
             let chunk = sent[2]["#t"].as_array().unwrap();
             assert!(chunk.len() <= REQ_TAG_CHUNK, "chunk {index} has {}", chunk.len());
             for tag in chunk {
@@ -1007,32 +1001,95 @@ mod tests {
         assert_eq!(covered, tags, "the chunks together must cover every tag");
 
         // The refresh path CLOSEs everything the generation opened.
-        let mut close_sink = VecSink::default();
-        close_subscriptions(&mut close_sink, opened).await.unwrap();
+        let (close_out, mut close_rx) = outbox();
+        close_subscriptions(&close_out, 0, opened).unwrap();
         let closed: Vec<Value> =
-            close_sink.0.iter().map(|raw| serde_json::from_str(raw).unwrap()).collect();
+            drain(&mut close_rx).iter().map(|raw| serde_json::from_str(raw).unwrap()).collect();
         assert_eq!(closed.len(), 3);
         for (index, frame) in closed.iter().enumerate() {
             assert_eq!(frame[0], "CLOSE");
-            assert_eq!(frame[1], format!("push-{index}").as_str());
+            assert_eq!(frame[1], format!("push-g0-{index}").as_str());
         }
     }
 
-    /// The subscription-id check: prefix plus an index inside the open
-    /// count. Stale generations' ids and invented ids are nobody's.
+    /// The mode boundary: the largest union ten chunked REQs can carry
+    /// stays chunked; one tag more goes firehose.
     #[test]
-    fn only_open_subscription_ids_are_ours() {
-        assert_eq!(our_subscription("push-0", 1), Some(0));
-        assert_eq!(our_subscription("push-2", 3), Some(2));
-        assert_eq!(our_subscription("push-1", 1), None, "stale generation");
-        assert_eq!(our_subscription("push", 2), None);
-        assert_eq!(our_subscription("push-", 2), None);
-        assert_eq!(our_subscription("push-x", 2), None);
-        assert_eq!(our_subscription("other-0", 2), None);
+    fn the_subscription_mode_switches_at_the_chunk_capacity() {
+        assert_eq!(subscription_mode(1), SubscriptionMode::Chunked);
+        assert_eq!(
+            subscription_mode(SUBS_PER_CONNECTION * REQ_TAG_CHUNK),
+            SubscriptionMode::Chunked
+        );
+        assert_eq!(
+            subscription_mode(SUBS_PER_CONNECTION * REQ_TAG_CHUNK + 1),
+            SubscriptionMode::Firehose
+        );
+    }
+
+    /// A tag union too large for the per-connection subscription cap
+    /// becomes exactly ONE kinds-only subscription: no `#t` filter at
+    /// all (the watched set is applied locally in handle_event), and
+    /// so no disclosure of the registered-tag list to the relay.
+    #[tokio::test]
+    async fn a_huge_tag_set_becomes_one_firehose_subscription() {
+        let (out, mut rx) = outbox();
+        let tags: BTreeSet<String> =
+            (0..SUBS_PER_CONNECTION * REQ_TAG_CHUNK + 1).map(|i| format!("tag{i:03}")).collect();
+        let opened = send_reqs(&out, &tags, since_for(None), 2).unwrap();
+        assert_eq!(opened, 1, "a firehose session holds a single subscription");
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1);
+        let sent: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(sent[0], "REQ");
+        assert_eq!(sent[1], "push-g2-0");
+        let filter = &sent[2];
+        assert_eq!(filter["kinds"], serde_json::json!([34113, 24113]));
+        assert!(filter.get("#t").is_none(), "a firehose REQ must not name the tags");
+        assert!(filter["since"].is_u64());
+    }
+
+    /// The subscription-id check: prefix, GENERATION, and an index
+    /// inside the open count. A stale generation's ids — EOSE arriving
+    /// late for subscriptions a refresh already closed — and invented
+    /// ids are nobody's.
+    #[test]
+    fn only_the_current_generations_ids_are_ours() {
+        assert_eq!(our_subscription("push-g0-0", 0, 1), Some(0));
+        assert_eq!(our_subscription("push-g3-2", 3, 3), Some(2));
+        assert_eq!(our_subscription("push-g0-1", 0, 1), None, "index outside the open count");
+        assert_eq!(our_subscription("push-g0-0", 1, 1), None, "stale generation");
+        assert_eq!(our_subscription("push-g2-0", 1, 1), None, "future generation");
+        assert_eq!(our_subscription("push-g0", 0, 2), None);
+        assert_eq!(our_subscription("push-g-0", 0, 2), None);
+        assert_eq!(our_subscription("push-gx-0", 0, 2), None);
+        assert_eq!(our_subscription("push-0", 0, 2), None, "the pre-generation id shape");
+        assert_eq!(our_subscription("other-0", 0, 2), None);
+    }
+
+    /// A stale generation's EOSE must not clear the NEW generation's
+    /// confirmation expectation: the pending set is re-armed at
+    /// refresh, and only current-generation ids may drain it.
+    #[test]
+    fn a_stale_generation_eose_does_not_confirm_the_new_one() {
+        // Generation 1 just re-issued two REQs; generation 0's late
+        // EOSE arrives.
+        let mut eose_pending: HashSet<usize> = (0..2).collect();
+        if let Some(index) = our_subscription("push-g0-0", 1, 2) {
+            eose_pending.remove(&index);
+        }
+        assert_eq!(eose_pending.len(), 2, "the stale EOSE cleared nothing");
+        // The current generation's confirmations drain it.
+        for id in ["push-g1-0", "push-g1-1"] {
+            if let Some(index) = our_subscription(id, 1, 2) {
+                eose_pending.remove(&index);
+            }
+        }
+        assert!(eose_pending.is_empty());
     }
 
     /// A sink whose peer stopped reading: poll_ready parks forever, and
-    /// without the send timeout the whole relay loop would wedge there.
+    /// without the send timeout the writer would wedge there.
     struct WedgedSink;
 
     impl Sink<Message> for WedgedSink {
@@ -1052,13 +1109,40 @@ mod tests {
     }
 
     /// A wedged socket send trips the send timeout instead of parking
-    /// the caller forever — the seam every send site goes through.
+    /// the caller forever — the seam every writer send goes through.
     #[tokio::test(start_paused = true)]
     async fn a_wedged_socket_send_trips_the_send_timeout() {
         let mut sink = WedgedSink;
         let started = tokio::time::Instant::now();
         assert!(send_timed(&mut sink, Message::Ping(Vec::new())).await.is_err());
         assert!(started.elapsed() >= Duration::from_secs(SEND_TIMEOUT_SECS));
+    }
+
+    /// The writer's failure signal: a wedged send makes the writer
+    /// exit, which closes the outbox — every later enqueue fails, and
+    /// the session (which also watches the writer's handle) breaks to
+    /// the reconnect path.
+    #[tokio::test(start_paused = true)]
+    async fn a_wedged_writer_closes_the_outbox() {
+        let (out, rx) = outbox();
+        let writer = tokio::spawn(run_writer(WedgedSink, rx));
+        assert!(enqueue_out(&out, Message::Ping(Vec::new())).is_ok());
+        // The send wedges; past the send timeout the writer exits.
+        writer.await.unwrap();
+        assert!(
+            enqueue_out(&out, Message::Ping(Vec::new())).is_err(),
+            "the dead writer's outbox must refuse further frames"
+        );
+    }
+
+    /// Arms never await the socket: enqueueing onto a full outbox (a
+    /// writer wedged deeper than its timeout) fails immediately instead
+    /// of parking the caller — the read-timeout arm keeps its turn.
+    #[test]
+    fn enqueueing_onto_a_full_outbox_fails_immediately_instead_of_parking() {
+        let (out, _rx) = mpsc::channel::<Message>(1);
+        assert!(enqueue_out(&out, Message::Ping(Vec::new())).is_ok());
+        assert!(enqueue_out(&out, Message::Ping(Vec::new())).is_err());
     }
 
     /// The EOSE-expectation decision: a generation with unconfirmed
@@ -1093,7 +1177,7 @@ mod tests {
     fn event(id: &str, tags: &[&str]) -> String {
         let tag_arrays: Vec<Value> =
             tags.iter().map(|t| serde_json::json!(["t", t])).collect();
-        serde_json::json!(["EVENT", "push-0", {
+        serde_json::json!(["EVENT", "push-g0-0", {
             "id": id,
             "kind": 34113,
             "tags": tag_arrays,
@@ -1107,25 +1191,55 @@ mod tests {
     #[tokio::test]
     async fn only_watched_tags_dispatch_and_only_once_per_event() {
         let (tx, mut rx) = mpsc::channel(16);
-        let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let mut seen = SeenEvents::default();
         let mut drops: u64 = 0;
         let watched: BTreeSet<String> = ["aa".to_string()].into();
 
         // A tag outside the filter set must not wake anyone — a relay
         // answering outside its filter doesn't get to use another
         // relay's tags.
-        handle_event(&event("e1", &["zz", "aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
+        handle_event(&event("e1", &["zz", "aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
         assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
         assert!(rx.try_recv().is_err());
 
         // The same event id again (a replay on this connection) is a
         // no-op.
-        handle_event(&event("e1", &["aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
+        handle_event(&event("e1", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
         assert!(rx.try_recv().is_err());
 
         // A fresh event dispatches again.
-        handle_event(&event("e2", &["aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
+        handle_event(&event("e2", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
         assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string(), "e2".to_string()));
+    }
+
+    /// The local tag filter is what a FIREHOSE session rests on: its
+    /// kinds-only REQ named no tags, so an unwatched tag arriving in
+    /// the stream must dispatch nothing, and a watched one must — the
+    /// same handle_event check chunked mode uses against out-of-filter
+    /// answers.
+    #[tokio::test]
+    async fn a_firehose_stream_dispatches_only_locally_watched_tags() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut seen = SeenEvents::default();
+        let mut drops: u64 = 0;
+        let watched: BTreeSet<String> =
+            (0..SUBS_PER_CONNECTION * REQ_TAG_CHUNK + 1).map(|i| format!("tag{i:03}")).collect();
+        assert_eq!(subscription_mode(watched.len()), SubscriptionMode::Firehose);
+
+        // An inbox-kind event on an unwatched tag: local filtering
+        // drops it (liveness credit only).
+        assert_eq!(
+            handle_event(&event("f1", &["unwatched"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
+            FrameCredit::Event
+        );
+        assert!(rx.try_recv().is_err(), "an unwatched tag must not dispatch in firehose mode");
+
+        // A watched tag dispatches exactly as in chunked mode.
+        handle_event(&event("f2", &["tag007"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            ("tag007".to_string(), RELAY.to_string(), "f2".to_string())
+        );
     }
 
     /// An unmatched event must not consume a dedupe slot: a relay
@@ -1134,35 +1248,35 @@ mod tests {
     #[tokio::test]
     async fn an_unmatched_event_does_not_consume_a_seen_slot() {
         let (tx, mut rx) = mpsc::channel(16);
-        let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let mut seen = SeenEvents::default();
         let mut drops: u64 = 0;
         let watched: BTreeSet<String> = ["aa".to_string()].into();
 
         // Same id, no matching tag: ignored AND unremembered.
-        handle_event(&event("e1", &["zz"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
+        handle_event(&event("e1", &["zz"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
         assert!(rx.try_recv().is_err());
 
         // The real event with that id still dispatches.
-        handle_event(&event("e1", &["aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
+        handle_event(&event("e1", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
         assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
     }
 
     #[tokio::test]
     async fn non_event_messages_are_ignored() {
         let (tx, mut rx) = mpsc::channel(16);
-        let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let mut seen = SeenEvents::default();
         let mut drops: u64 = 0;
         let watched: BTreeSet<String> = ["aa".to_string()].into();
         for junk in [
-            r#"["EOSE","push-0"]"#,
+            r#"["EOSE","push-g0-0"]"#,
             r#"["NOTICE","hello"]"#,
             r#"{"not":"an array"}"#,
             "not json",
-            r#"["EVENT","push-0"]"#,
+            r#"["EVENT","push-g0-0"]"#,
             // Wrong subscription id: not this watcher's stream.
             r#"["EVENT","other",{"id":"e9","tags":[["t","aa"]]}]"#,
         ] {
-            handle_event(junk, RELAY, &watched, 1, &tx, &seen, &mut drops);
+            handle_event(junk, RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
         }
         assert!(rx.try_recv().is_err());
     }
@@ -1175,22 +1289,22 @@ mod tests {
     #[tokio::test]
     async fn liveness_credit_is_earned_only_by_meaningful_frames() {
         let (tx, _rx) = mpsc::channel(16);
-        let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let mut seen = SeenEvents::default();
         let mut drops: u64 = 0;
         let watched: BTreeSet<String> = ["aa".to_string()].into();
 
         // Earns credit: a matched EVENT, an unmatched-but-parsed EVENT
         // on our subscription, and EOSE confirming our subscription.
         assert_eq!(
-            handle_event(&event("e1", &["aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops),
+            handle_event(&event("e1", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
             FrameCredit::Event
         );
         assert_eq!(
-            handle_event(&event("e2", &["zz"]), RELAY, &watched, 1, &tx, &seen, &mut drops),
+            handle_event(&event("e2", &["zz"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
             FrameCredit::Event
         );
         assert_eq!(
-            handle_event(r#"["EOSE","push-0"]"#, RELAY, &watched, 1, &tx, &seen, &mut drops),
+            handle_event(r#"["EOSE","push-g0-0"]"#, RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
             FrameCredit::Eose(0)
         );
 
@@ -1203,14 +1317,17 @@ mod tests {
             "not json",
             r#"{"not":"an array"}"#,
             "[]",
-            r#"["EOSE","push-1"]"#,
+            r#"["EOSE","push-g0-1"]"#,
+            r#"["EOSE","push-g1-0"]"#,
+            r#"["EOSE","push-0"]"#,
             r#"["EOSE","other"]"#,
             r#"["EVENT","other",{"id":"e9","kind":34113,"tags":[["t","aa"]]}]"#,
-            r#"["EVENT","push-0"]"#,
-            r#"["EVENT","push-0",{"kind":34113,"tags":[["t","aa"]]}]"#,
+            r#"["EVENT","push-g1-0",{"id":"e9","kind":34113,"tags":[["t","aa"]]}]"#,
+            r#"["EVENT","push-g0-0"]"#,
+            r#"["EVENT","push-g0-0",{"kind":34113,"tags":[["t","aa"]]}]"#,
         ] {
             assert_eq!(
-                handle_event(none, RELAY, &watched, 1, &tx, &seen, &mut drops),
+                handle_event(none, RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
                 FrameCredit::None,
                 "{none}"
             );
@@ -1223,39 +1340,77 @@ mod tests {
     #[tokio::test]
     async fn a_wrong_kind_event_does_not_dispatch() {
         let (tx, mut rx) = mpsc::channel(16);
-        let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let mut seen = SeenEvents::default();
         let mut drops: u64 = 0;
         let watched: BTreeSet<String> = ["aa".to_string()].into();
         for wrong in [
-            r#"["EVENT","push-0",{"id":"w1","kind":1,"tags":[["t","aa"]]}]"#,
-            r#"["EVENT","push-0",{"id":"w2","kind":30023,"tags":[["t","aa"]]}]"#,
-            r#"["EVENT","push-0",{"id":"w3","tags":[["t","aa"]]}]"#, // no kind at all
+            r#"["EVENT","push-g0-0",{"id":"w1","kind":1,"tags":[["t","aa"]]}]"#,
+            r#"["EVENT","push-g0-0",{"id":"w2","kind":30023,"tags":[["t","aa"]]}]"#,
+            r#"["EVENT","push-g0-0",{"id":"w3","tags":[["t","aa"]]}]"#, // no kind at all
         ] {
-            handle_event(wrong, RELAY, &watched, 1, &tx, &seen, &mut drops);
+            handle_event(wrong, RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
         }
         assert!(rx.try_recv().is_err());
         // The same tag on a real inbox kind still dispatches — and the
         // wrong-kind events above consumed no dedupe slot.
-        handle_event(&event("w1", &["aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
+        handle_event(&event("w1", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
         assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string(), "w1".to_string()));
     }
 
     /// A full dispatch channel drops the wake (counted) instead of
-    /// parking the read loop; the drop is re-covered by later events
-    /// plus the dispatcher's collapse.
+    /// parking the read loop — and the dropped event is NOT marked
+    /// seen, so a relay replay can retry it.
     #[test]
     fn a_full_dispatch_channel_drops_and_counts_instead_of_blocking() {
         let (tx, mut rx) = mpsc::channel(1);
-        let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let mut seen = SeenEvents::default();
         let mut drops: u64 = 0;
         let watched: BTreeSet<String> = ["aa".to_string()].into();
-        handle_event(&event("e1", &["aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
+        handle_event(&event("e1", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
         assert_eq!(drops, 0);
         // The channel (capacity 1) is now full: the next matched event
-        // returns immediately, counting a drop.
-        handle_event(&event("e2", &["aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
+        // returns immediately, counting a drop — and stays
+        // unremembered, so the relay's replay is its retry.
+        handle_event(&event("e2", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        assert_eq!(drops, 1);
+        assert!(seen.contains("e1"));
+        assert!(!seen.contains("e2"), "a dropped wake must not be permanently deduped");
+        assert_eq!(rx.try_recv().unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The drop-and-replay composition, on a multi-tag event: one tag's
+    /// wake fits the channel, the second is dropped — the event stays
+    /// out of the seen-LRU, the replay dispatches BOTH tags (the one
+    /// that already sent is suppressed downstream by the dispatcher's
+    /// (event, device, tag) guard), and only then is the event
+    /// remembered.
+    #[test]
+    fn a_partially_dropped_event_is_retried_whole_by_a_replay() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut seen = SeenEvents::default();
+        let mut drops: u64 = 0;
+        let watched: BTreeSet<String> = ["aa".to_string(), "bb".to_string()].into();
+
+        // Both tags match; capacity 1 takes "aa" and drops "bb".
+        handle_event(&event("e1", &["aa", "bb"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
         assert_eq!(drops, 1);
         assert_eq!(rx.try_recv().unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
+        assert!(!seen.contains("e1"), "a partially dropped event stays retryable");
+
+        // The relay replays the event with room in the channel: both
+        // tags dispatch (aa's duplicate is the dispatcher guard's
+        // problem, and its key is tag-scoped exactly so bb still
+        // wakes), and the event is now remembered.
+        let (tx_roomy, mut rx_roomy) = mpsc::channel(4);
+        handle_event(&event("e1", &["aa", "bb"]), RELAY, &watched, 0, 1, &tx_roomy, &mut seen, &mut drops);
+        assert_eq!(drops, 1, "no further drops");
+        assert_eq!(rx_roomy.try_recv().unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
+        assert_eq!(rx_roomy.try_recv().unwrap(), ("bb".to_string(), RELAY.to_string(), "e1".to_string()));
+        assert!(seen.contains("e1"));
+        // And a further replay is now a no-op.
+        handle_event(&event("e1", &["aa", "bb"]), RELAY, &watched, 0, 1, &tx_roomy, &mut seen, &mut drops);
+        assert!(rx_roomy.try_recv().is_err());
         assert!(rx.try_recv().is_err());
     }
 
@@ -1278,7 +1433,10 @@ mod tests {
 
     /// A relay task that died (panicked) must not keep wearing a
     /// live-looking handle: reconcile reaps the finished handle and
-    /// respawns a watcher for the still-desired relay.
+    /// respawns a watcher for the still-desired relay. The pool owner
+    /// runs this reconcile on the health tick as well as on
+    /// registration changes, so the reap needs no registration to ever
+    /// change.
     #[tokio::test]
     async fn reconcile_respawns_a_finished_relay_task() {
         let state = crate::testutil::make_state(crate::testutil::test_config());
