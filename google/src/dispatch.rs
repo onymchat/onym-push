@@ -1007,4 +1007,81 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
         assert!(wakes.lock().unwrap().is_empty());
     }
+
+    /// Why the wake guard's key carries the TAG: one event can match
+    /// two of a device's conversations, and each (device, tag) owns
+    /// its own push. An (event, device) key would let the first tag's
+    /// enqueue swallow the second tag's wake outright; the tag-scoped
+    /// key gives both their push — while the mirrored-relay same-tag
+    /// case (the guard's headline, proven above) stays suppressed.
+    #[tokio::test(start_paused = true)]
+    async fn one_event_matching_two_tags_wakes_each_tag() {
+        let (state, tx, wakes) = setup(vec![]);
+        let encrypted =
+            crypto::encrypt_for_storage(b"fcm-token-1", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .seed_registration(
+                "dev1",
+                &encrypted,
+                &[
+                    ("tag-a".to_string(), RELAY_A.to_string()),
+                    ("tag-b".to_string(), RELAY_A.to_string()),
+                ],
+                100,
+            )
+            .unwrap();
+        // The watcher matched both tags on ONE event and dispatched a
+        // wake per tag.
+        send_event(&tx, "tag-a", RELAY_A, "evt-two-tags").await;
+        send_event(&tx, "tag-b", RELAY_A, "evt-two-tags").await;
+        // Floor (5s) + jitter (≤15s) per key, plus slack.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        assert_eq!(
+            wakes.lock().unwrap().len(),
+            2,
+            "each (device, tag) is owed its own push for the one event"
+        );
+    }
+
+    /// With no push sink configured the dispatcher refuses at the
+    /// door: no store query, no guard record, no pending key, no
+    /// queue entry — the boot-time warning said it all once.
+    #[tokio::test]
+    async fn an_unconfigured_sink_short_circuits_enqueue() {
+        let state = testutil::make_state(testutil::test_config());
+        let encrypted =
+            crypto::encrypt_for_storage(b"fcm-token-1", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .seed_registration(
+                "dev1",
+                &encrypted,
+                &[("tag-a".to_string(), RELAY_A.to_string())],
+                100,
+            )
+            .unwrap();
+
+        let dispatcher: Dispatcher<RecordingSink> = Dispatcher::new(Arc::clone(&state), None);
+        let mut queue: DelayQueue<PendingPush> = DelayQueue::new();
+        let mut pending: HashSet<(String, String)> = HashSet::new();
+        let mut recent_wakes = RecentWakes::default();
+        dispatcher.enqueue("tag-a", RELAY_A, "evt-1", &mut queue, &mut pending, &mut recent_wakes);
+        assert!(pending.is_empty(), "no pending key may be spent on an unsendable wake");
+        assert!(queue.is_empty(), "nothing may sit in the delay queue");
+        assert!(recent_wakes.set.is_empty(), "not even a guard record is spent");
+
+        // The same enqueue WITH a sink does all of that — proving the
+        // seeding above is what a configured dispatcher acts on.
+        let sink = RecordingSink {
+            wakes: Arc::new(Mutex::new(Vec::new())),
+            answers: Mutex::new(VecDeque::new()),
+            gate: None,
+        };
+        let configured = Dispatcher::new(state, Some(sink));
+        configured.enqueue("tag-a", RELAY_A, "evt-1", &mut queue, &mut pending, &mut recent_wakes);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(recent_wakes.set.len(), 1);
+    }
 }
