@@ -142,8 +142,8 @@ pub fn status_invalidates_bearer(status: u16) -> bool {
 /// mapping is testable without a network. `Gone` is answered for 404,
 /// for an error body whose details carry the FCM `errorCode`
 /// `UNREGISTERED`, or whose status is `NOT_FOUND` — with a raw
-/// substring fallback for bodies that fail to parse as the documented
-/// shape.
+/// substring fallback, on client-error statuses only, for bodies that
+/// fail to parse as the documented shape.
 pub fn classify_response(
     status: u16,
     body: &str,
@@ -152,7 +152,7 @@ pub fn classify_response(
     if status == 200 {
         return PushResult::Success;
     }
-    if status == 404 || body_names_unregistered(body) {
+    if status == 404 || body_names_unregistered(status, body) {
         return PushResult::Gone;
     }
     if status_invalidates_bearer(status) {
@@ -171,8 +171,14 @@ pub fn classify_response(
 /// documented `{"error":{"status":..,"details":[{"errorCode":..}]}}`
 /// shape first; falls back to a substring check so a drifted or
 /// truncated body still deletes a dead registration rather than
-/// retrying it forever.
-fn body_names_unregistered(body: &str) -> bool {
+/// retrying it forever. The substring fallback runs on client-error
+/// statuses ONLY: a 429 or 5xx body is often not FCM's own verdict —
+/// a load-balancer error page, a wrapped upstream error — and
+/// "NOT_FOUND" inside one must earn a retry, never delete a live
+/// registration. The documented-shape parse keeps its full reach: a
+/// body that actually carries FCM's `UNREGISTERED` errorCode is FCM
+/// speaking, whatever status wrapped it.
+fn body_names_unregistered(status: u16, body: &str) -> bool {
     if let Ok(parsed) = serde_json::from_str::<Value>(body) {
         if let Some(error) = parsed.get("error") {
             if error.get("status").and_then(Value::as_str) == Some("NOT_FOUND") {
@@ -187,5 +193,11 @@ fn body_names_unregistered(body: &str) -> bool {
             }
         }
     }
-    body.contains("UNREGISTERED") || body.contains("NOT_FOUND")
+    // "Client error" here excludes the client errors classified as
+    // transient — 429 and the bearer failures 401/403 — which must
+    // reach the Retry branch whatever their body says.
+    (400..=499).contains(&status)
+        && !status_invalidates_bearer(status)
+        && status != 429
+        && (body.contains("UNREGISTERED") || body.contains("NOT_FOUND"))
 }

@@ -55,21 +55,10 @@ use crate::fcm::{FcmClient, PushResult};
 /// the whole dispatcher behind its timeout.
 const MAX_IN_FLIGHT: usize = 16;
 
-/// rusqlite calls block the thread they run on; on the dispatcher's
-/// async loop that stalls every other arm of the select. Production
-/// runs a multi-thread runtime, where `block_in_place` hands the
-/// blocked slot to another worker; the current-thread runtime the
-/// tests use forbids `block_in_place`, so there the call runs inline
-/// (which is also harmless: the tests' in-memory store never waits).
-fn blocking<T>(f: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::current().runtime_flavor()
-        == tokio::runtime::RuntimeFlavor::MultiThread
-    {
-        tokio::task::block_in_place(f)
-    } else {
-        f()
-    }
-}
+/// See `util::blocking` — every store touch on the dispatcher's async
+/// loop routes through it so rusqlite cannot stall the select's other
+/// arms.
+use crate::util::blocking;
 
 /// How long an (event_id, device_id, tag) wake record is retained. The
 /// watcher's reconnect lookback (`MAX_LOOKBACK_SECS`, 600s) is the

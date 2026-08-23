@@ -220,7 +220,11 @@ fn reconcile(
     dispatch_tx: &mpsc::Sender<(String, String, String)>,
     handles: &mut HashMap<String, RelayHandle>,
 ) {
-    let mut desired = match state.store.relays_with_tags() {
+    // Through `util::blocking`, like every store touch in dispatch.rs:
+    // reconcile runs on the pool's async task, and a slow disk under a
+    // bare rusqlite call would stall the select that watches for
+    // registration changes.
+    let mut desired = match crate::util::blocking(|| state.store.relays_with_tags()) {
         Ok(map) => map,
         Err(e) => {
             tracing::warn!(error = %e, "relay reconcile query failed");

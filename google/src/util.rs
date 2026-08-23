@@ -47,3 +47,22 @@ pub fn base64_encode(value: &[u8]) -> String {
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
+
+/// Run a blocking call (rusqlite) from async code without stalling
+/// the runtime. rusqlite calls block the thread they run on; on an
+/// async task that stalls every other arm of its select. Production
+/// runs a multi-thread runtime, where `block_in_place` hands the
+/// blocked slot to another worker; the current-thread runtime the
+/// tests use forbids `block_in_place`, so there the call runs inline
+/// (which is also harmless: the tests' in-memory store never waits).
+/// Shared by the dispatcher and the watcher's reconcile — every store
+/// touch from a pool task routes through here.
+pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}

@@ -35,8 +35,10 @@ tags, relay URLs, challenge purposes) goes to the response body alone.
   answers `{"challenge","expiresAt"}`: base64 of 32 random bytes,
   single-use, valid `PUSH_CHALLENGE_TTL_SECS`. Unauthenticated by
   design (a challenge authorizes nothing by itself) and throttled: a
-  fixed-window rate limit and an outstanding-rows ceiling both answer
-  429 with the `capacity` error code — retry shortly.
+  fixed-window rate limit (`PUSH_CHALLENGE_RATE_LIMIT_PER_MIN`,
+  default 600) and an outstanding-rows ceiling (the tighter bound in
+  practice) both answer 429 with the `capacity` error code — retry
+  shortly.
 - `POST /v1/register` — replace-all upsert of a device's subscription
   set. Authenticated by a single-use Ed25519 session signature over a
   challenge-bearing payload (context `onym-push-android-register-v1`;
@@ -103,25 +105,39 @@ exists.
 
 ## The Play Integrity classifier
 
-Four prerequisites, all required: fresh `timestampMillis` (within
+Five prerequisites, all required: fresh `timestampMillis` (within
 `PUSH_PLAY_TOKEN_MAX_AGE_SECS`) with the expected `requestPackageName`
 and a `requestHash` matching the recomputed payload hash;
 `PLAY_RECOGNIZED` with the expected package; a signing-certificate
-digest in `PUSH_PLAY_CERT_SHA256_DIGESTS`; `LICENSED`. Deliberately
-absent: everything deviceRecall (this service reads no device marks
-and writes none) and `MEETS_DEVICE_INTEGRITY` (a push wake is not a
-moderation gate). A token Google rejects (4xx from
-`decodeIntegrityToken`) is refused as `signature_invalid`, never
-treated as valid.
+digest in `PUSH_PLAY_CERT_SHA256_DIGESTS`; `LICENSED`; and
+`MEETS_DEVICE_INTEGRITY` — device integrity is the genuineness bound
+the registration abuse-resistance story rests on; without it an
+emulator farm passes every app-level check. Deliberately absent:
+everything deviceRecall only (this service reads no device marks and
+writes none). A token Google rejects (4xx from `decodeIntegrityToken`)
+is refused as `signature_invalid`, never treated as valid.
+
+Be honest about what the fifth prerequisite costs: a rooted device, a
+custom ROM, or any device whose attestation is degraded below
+`MEETS_DEVICE_INTEGRITY` is refused registration and gets no push.
+That device is not cut off from messages — push is a wake, not the
+transport; the client's own relay subscription replays everything on
+app open — it just isn't woken. An operator who prefers
+signature-only registration over that refusal has
+`PUSH_ALLOW_NO_INTEGRITY`.
 
 ## The FCM wake
 
 Data-only and content-free: `{"data":{"wake":"1"}}` with
 `priority: high`, `ttl: 600s`, and a per-(device, tag) HKDF-derived
 `collapse_key`. The client renders locally from its own relay
-subscription; nothing else is handed to Google. A 404 or an
-`UNREGISTERED`/`NOT_FOUND` error body deletes the registration; 429
-and 5xx earn one jittered retry, deferred further when the response
+subscription; nothing else is handed to Google. A 404, an error body
+carrying FCM's `UNREGISTERED` errorCode, or a client-error status
+whose body names `UNREGISTERED`/`NOT_FOUND` deletes the registration
+— on 429 and 5xx the raw-substring check is deliberately not trusted
+(a load-balancer error page saying `NOT_FOUND` is not a verdict on
+the token); those statuses earn one jittered retry, deferred further
+when the response
 carries a Retry-After (seconds form, capped at five minutes); 401/403
 discard the cached OAuth bearer before the retry.
 

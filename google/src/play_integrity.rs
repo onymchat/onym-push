@@ -49,9 +49,12 @@ pub struct AccountDetails {
     pub app_licensing_verdict: Option<String>,
 }
 
-/// Only the sections the push classifier reads. `deviceIntegrity` (and
-/// everything recall) arrives on the wire and is deliberately not
-/// deserialized: this profile's prerequisites end at LICENSED.
+/// Only the sections the push classifier reads: request details, app
+/// integrity, device integrity (the classifier requires
+/// `MEETS_DEVICE_INTEGRITY` — the fifth prerequisite), and account
+/// details. Everything deviceRecall arrives on the wire and is
+/// deliberately not deserialized: this service reads no device marks
+/// and writes none.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecodedVerdict {

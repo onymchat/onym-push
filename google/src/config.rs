@@ -89,6 +89,14 @@ pub struct Config {
     /// calls an anonymous caller can trigger (Play Integrity, DNS).
     pub register_rate_limit_per_min: u32,
 
+    /// Process-wide fixed-window budget for /v1/challenge issues per
+    /// minute. Generous against real clients (one challenge per
+    /// register or unregister session), tight against a table-growing
+    /// loop. In practice the outstanding-rows ceiling
+    /// (`MAX_OUTSTANDING_CHALLENGES` in api.rs) is the tighter bound —
+    /// this window mostly caps the write rate toward that ceiling.
+    pub challenge_rate_limit_per_min: u32,
+
     /// Floor between two push attempts to the same (device, tag),
     /// seconds. Collapse below this floor bounds per-conversation
     /// timing resolution at normal cadence; messages spaced wider than
@@ -165,6 +173,7 @@ impl Config {
             max_relays_per_host: parse_or("PUSH_MAX_RELAYS_PER_HOST", 4)?,
             max_relays_global: parse_or("PUSH_MAX_RELAYS_GLOBAL", 50)?,
             register_rate_limit_per_min: parse_or("PUSH_REGISTER_RATE_LIMIT_PER_MIN", 60)?,
+            challenge_rate_limit_per_min: parse_or("PUSH_CHALLENGE_RATE_LIMIT_PER_MIN", 600)?,
             challenge_ttl_secs: parse_or("PUSH_CHALLENGE_TTL_SECS", 600)?,
             stale_days: parse_or("PUSH_STALE_DAYS", 60)?,
             session_max_skew_secs: parse_or("PUSH_SESSION_MAX_SKEW_SECS", 300)?,
@@ -189,6 +198,7 @@ impl Config {
             max_relays_per_host: limits.max_relays_per_host,
             max_relays_global: limits.max_relays_global,
             register_rate_limit_per_min: limits.register_rate_limit_per_min,
+            challenge_rate_limit_per_min: limits.challenge_rate_limit_per_min,
             min_interval_secs: parse_or("PUSH_MIN_INTERVAL_SECS", 30)?,
             jitter_max_secs: parse_or("PUSH_JITTER_MAX_SECS", 15)?,
             stale_days: limits.stale_days,
@@ -263,6 +273,12 @@ Optional:
                                 admitted per minute (default: 60). Global by
                                 design — no per-IP state is ever kept; run
                                 per-source limits at the edge if needed.
+  PUSH_CHALLENGE_RATE_LIMIT_PER_MIN
+                                Process-wide /v1/challenge issues admitted per
+                                minute (default: 600). Same global-by-design
+                                shape. The outstanding-challenges ceiling is
+                                the tighter bound in practice; this caps the
+                                write rate toward it.
   PUSH_MIN_INTERVAL_SECS        Floor between push attempts to one (device, tag)
                                 (default: 30)
   PUSH_JITTER_MAX_SECS          Random delay bound before each push (default: 15)
@@ -292,6 +308,7 @@ struct Limits {
     max_relays_per_host: usize,
     max_relays_global: usize,
     register_rate_limit_per_min: u32,
+    challenge_rate_limit_per_min: u32,
     challenge_ttl_secs: i64,
     stale_days: i64,
     session_max_skew_secs: i64,
@@ -299,13 +316,14 @@ struct Limits {
 
 impl Limits {
     fn validate(&self) -> Result<(), String> {
-        let positives: [(&str, i64); 9] = [
+        let positives: [(&str, i64); 10] = [
             ("PUSH_MAX_TAGS_PER_DEVICE", self.max_tags_per_device as i64),
             ("PUSH_MAX_RELAYS_PER_TAG", self.max_relays_per_tag as i64),
             ("PUSH_MAX_RELAYS_PER_DEVICE", self.max_relays_per_device as i64),
             ("PUSH_MAX_RELAYS_PER_HOST", self.max_relays_per_host as i64),
             ("PUSH_MAX_RELAYS_GLOBAL", self.max_relays_global as i64),
             ("PUSH_REGISTER_RATE_LIMIT_PER_MIN", self.register_rate_limit_per_min as i64),
+            ("PUSH_CHALLENGE_RATE_LIMIT_PER_MIN", self.challenge_rate_limit_per_min as i64),
             ("PUSH_CHALLENGE_TTL_SECS", self.challenge_ttl_secs),
             ("PUSH_STALE_DAYS", self.stale_days),
             ("PUSH_SESSION_MAX_SKEW_SECS", self.session_max_skew_secs),
@@ -344,6 +362,7 @@ mod tests {
             max_relays_per_host: 4,
             max_relays_global: 50,
             register_rate_limit_per_min: 60,
+            challenge_rate_limit_per_min: 600,
             challenge_ttl_secs: 600,
             stale_days: 60,
             session_max_skew_secs: 300,
@@ -361,7 +380,7 @@ mod tests {
 
     #[test]
     fn destructive_zeroes_are_refused_at_boot() {
-        let cases: [(&str, Limits); 9] = [
+        let cases: [(&str, Limits); 10] = [
             ("PUSH_MAX_TAGS_PER_DEVICE", Limits { max_tags_per_device: 0, ..limits() }),
             ("PUSH_MAX_RELAYS_PER_TAG", Limits { max_relays_per_tag: 0, ..limits() }),
             ("PUSH_MAX_RELAYS_PER_DEVICE", Limits { max_relays_per_device: 0, ..limits() }),
@@ -370,6 +389,10 @@ mod tests {
             (
                 "PUSH_REGISTER_RATE_LIMIT_PER_MIN",
                 Limits { register_rate_limit_per_min: 0, ..limits() },
+            ),
+            (
+                "PUSH_CHALLENGE_RATE_LIMIT_PER_MIN",
+                Limits { challenge_rate_limit_per_min: 0, ..limits() },
             ),
             ("PUSH_CHALLENGE_TTL_SECS", Limits { challenge_ttl_secs: 0, ..limits() }),
             ("PUSH_STALE_DAYS", Limits { stale_days: 0, ..limits() }),

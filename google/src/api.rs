@@ -48,11 +48,6 @@ pub struct AppState {
     pub register_window: std::sync::Mutex<(OffsetDateTime, u32)>,
 }
 
-/// Issues per fixed one-minute window before `/v1/challenge` answers
-/// 429. Generous against real clients (one challenge per register or
-/// unregister session), tight against a table-growing loop.
-const MAX_CHALLENGES_PER_MINUTE: u32 = 600;
-
 /// Unexpired challenges the store will hold before issuing refuses.
 /// Bounds the table against a distributed request rate; legitimate
 /// load never approaches it (challenges live `PUSH_CHALLENGE_TTL_SECS`
@@ -105,9 +100,10 @@ struct IssuedChallenge {
 ///
 /// Unauthenticated also means abusable: without a bound, a loop grows
 /// the challenges table at request-rate × TTL. Two caps close that —
-/// a fixed-window issue rate (429, retryable backoff) and a ceiling on
-/// outstanding rows so the table stays bounded even if the window
-/// constant is ever raised.
+/// a fixed-window issue rate (`PUSH_CHALLENGE_RATE_LIMIT_PER_MIN`;
+/// 429, retryable backoff) and a ceiling on outstanding rows so the
+/// table stays bounded even if the window budget is ever raised — the
+/// ceiling is the tighter bound in practice.
 async fn challenge(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ChallengeRequest>,
@@ -140,11 +136,15 @@ async fn challenge(
 /// an injected `now`.
 fn claim_challenge_issue_slot(state: &AppState, now: OffsetDateTime) -> Result<(), Error> {
     {
-        let mut window = state.challenge_window.lock().unwrap();
+        // Recover from poison like `register_window` and `Store::lock`:
+        // a panic in one request must not leave this counter
+        // permanently 500ing /v1/challenge — which would brick register
+        // AND unregister, since both start here.
+        let mut window = state.challenge_window.lock().unwrap_or_else(|p| p.into_inner());
         if now - window.0 >= time::Duration::minutes(1) {
             *window = (now, 0);
         }
-        if window.1 >= MAX_CHALLENGES_PER_MINUTE {
+        if window.1 >= state.config.challenge_rate_limit_per_min {
             return Err(Error::RateLimited(
                 "challenge issuance is throttled; retry shortly".into(),
             ));
