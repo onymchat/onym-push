@@ -156,6 +156,23 @@ struct PendingPush {
     is_retry: bool,
 }
 
+/// The one effect the dispatcher has on the world, as a seam: the
+/// production sink is the APNs client, tests record instead of
+/// sending.
+pub trait WakeSink: Send + Sync + 'static {
+    fn send_wake(
+        &self,
+        device_token_hex: &str,
+        collapse_id: &str,
+    ) -> impl std::future::Future<Output = PushResult> + Send;
+}
+
+impl WakeSink for ApnsClient {
+    async fn send_wake(&self, device_token_hex: &str, collapse_id: &str) -> PushResult {
+        ApnsClient::send_wake(self, device_token_hex, collapse_id).await
+    }
+}
+
 /// What a completed send task reports back to the main loop, which
 /// owns all Store bookkeeping.
 struct Completed {
@@ -163,17 +180,17 @@ struct Completed {
     result: PushResult,
 }
 
-pub struct Dispatcher {
+pub struct Dispatcher<S: WakeSink> {
     state: Arc<AppState>,
-    apns: Option<Arc<ApnsClient>>,
+    apns: Option<Arc<S>>,
     /// The storage key, HKDF-extracted once at construction; collapse
     /// ids are per-(device, tag) expansions of it. The raw AEAD key is
     /// never reused directly across primitives.
     collapse_kdf: Hkdf<Sha256>,
 }
 
-impl Dispatcher {
-    pub fn new(state: Arc<AppState>, apns: Option<ApnsClient>) -> Self {
+impl<S: WakeSink> Dispatcher<S> {
+    pub fn new(state: Arc<AppState>, apns: Option<S>) -> Self {
         let collapse_kdf = Hkdf::<Sha256>::new(Some(b"onym-push"), &state.storage_key);
         Self { state, apns: apns.map(Arc::new), collapse_kdf }
     }
@@ -412,7 +429,7 @@ impl Dispatcher {
     /// fire time, through the same (tag, relay)-scoped query that
     /// enqueued it: an unregister during the delay means no push, not
     /// a push to a deleted registration. `None` means nothing to send.
-    fn prepare(&self, push: &PendingPush) -> Option<(Arc<ApnsClient>, String, String)> {
+    fn prepare(&self, push: &PendingPush) -> Option<(Arc<S>, String, String)> {
         let apns = self.apns.as_ref()?;
         let devices = match blocking(|| {
             self.state.store.devices_for_tag_on_relay(&push.tag, &push.relay_url)
@@ -496,4 +513,576 @@ fn retry_delay(floor_and_jitter: Duration, retry_after: Option<Duration>) -> Dur
 /// The coarse epoch mixed into collapse-id derivation: a day counter.
 fn collapse_epoch(unix_now: u64) -> u64 {
     unix_now / 86_400
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::testutil;
+
+    const RELAY_A: &str = "wss://nostr.onym.app";
+    const RELAY_B: &str = "wss://relay.example.com";
+
+    /// The watcher-side of the dispatch channel: (tag, relay, event id).
+    type WakeTx = tokio::sync::mpsc::Sender<(String, String, String)>;
+    /// What setup_gated hands a test: state, the wake channel, the
+    /// recorded wakes, and the gate holding sends in flight.
+    type GatedSetup =
+        (Arc<crate::api::AppState>, WakeTx, Arc<Mutex<Vec<Wake>>>, Arc<tokio::sync::Semaphore>);
+
+    struct Wake {
+        token: String,
+        collapse_id: String,
+        at: tokio::time::Instant,
+    }
+
+    /// Records wakes instead of sending them; answers from a script,
+    /// then Success forever. An optional gate holds each send in
+    /// flight (recorded, unanswered) until the test releases a permit
+    /// — the seam for exercising the send window.
+    struct RecordingSink {
+        wakes: Arc<Mutex<Vec<Wake>>>,
+        answers: Mutex<VecDeque<PushResult>>,
+        gate: Option<Arc<tokio::sync::Semaphore>>,
+    }
+
+    impl WakeSink for RecordingSink {
+        async fn send_wake(&self, device_token_hex: &str, collapse_id: &str) -> PushResult {
+            self.wakes.lock().unwrap().push(Wake {
+                token: device_token_hex.to_string(),
+                collapse_id: collapse_id.to_string(),
+                at: tokio::time::Instant::now(),
+            });
+            if let Some(gate) = &self.gate {
+                gate.acquire().await.expect("gate never closed").forget();
+            }
+            self.answers.lock().unwrap().pop_front().unwrap_or(PushResult::Success)
+        }
+    }
+
+    fn setup(
+        answers: Vec<PushResult>,
+    ) -> (Arc<crate::api::AppState>, WakeTx, Arc<Mutex<Vec<Wake>>>) {
+        let (state, tx, wakes, _) = setup_gated(answers, false);
+        (state, tx, wakes)
+    }
+
+    fn setup_gated(answers: Vec<PushResult>, gated: bool) -> GatedSetup {
+        let state = testutil::make_state(testutil::test_config());
+        let encrypted =
+            crypto::encrypt_for_storage(b"\x0a\x0b", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .seed_registration(
+                "dev1",
+                &encrypted,
+                &[("tag-a".to_string(), RELAY_A.to_string())],
+                100,
+            )
+            .unwrap();
+        let wakes = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let sink = RecordingSink {
+            wakes: Arc::clone(&wakes),
+            answers: Mutex::new(answers.into()),
+            gate: gated.then(|| Arc::clone(&gate)),
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(Dispatcher::new(Arc::clone(&state), Some(sink)).run(rx));
+        (state, tx, wakes, gate)
+    }
+
+    /// Send a wake for a FRESH event: each call mints a unique event
+    /// id, so these exercise collapse/floor/retry behavior without the
+    /// (event, device) guard intervening.
+    async fn send(tx: &WakeTx, tag: &str, relay: &str) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_EVENT: AtomicU64 = AtomicU64::new(0);
+        let event_id = format!("evt-{}", NEXT_EVENT.fetch_add(1, Ordering::Relaxed));
+        send_event(tx, tag, relay, &event_id).await;
+    }
+
+    /// Send a wake for a NAMED event — the seam for exercising the
+    /// cross-relay (event, device) guard with the same id twice.
+    async fn send_event(tx: &WakeTx, tag: &str, relay: &str, event_id: &str) {
+        tx.send((tag.to_string(), relay.to_string(), event_id.to_string())).await.unwrap();
+    }
+
+    /// A burst of matched events while a push is pending collapses to
+    /// one wake — per-message resolution never reaches Apple.
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_collapses_to_one_wake() {
+        let (_state, tx, wakes) = setup(vec![]);
+        for _ in 0..5 {
+            send(&tx, "tag-a", RELAY_A).await;
+        }
+        // Past the maximum jitter (15s) plus slack.
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        // The wake carries the hex token and an opaque 16-char
+        // collapse id — nothing else.
+        assert_eq!(recorded[0].token, "0a0b");
+        assert_eq!(recorded[0].collapse_id.len(), 16);
+        assert!(recorded[0].collapse_id.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    /// After the pending push fires, a new event is a new wake — the
+    /// collapse window is per pending push, not forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_event_wakes_again() {
+        let (_state, tx, wakes) = setup(vec![]);
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        send(&tx, "tag-a", RELAY_A).await;
+        // Min interval (5s) + jitter (≤15s) + slack.
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 2);
+    }
+
+    /// An event arriving while the previous send is still IN FLIGHT
+    /// (fired from the queue but not yet answered) does not fire a
+    /// second push inside the min-interval floor: the (device, tag)
+    /// key is held pending until the send completes, and the next
+    /// wake respects the floor measured from the completed send.
+    #[tokio::test(start_paused = true)]
+    async fn an_event_during_the_send_window_does_not_double_fire() {
+        let (state, tx, wakes, gate) = setup_gated(vec![], true);
+        send(&tx, "tag-a", RELAY_A).await;
+        // Past max jitter: the send is now in flight, held by the gate.
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+
+        // A second event lands mid-send. It must be absorbed by the
+        // still-pending key, not queued as a fresh push.
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1, "no push may fire during the send window");
+
+        // Release the gate; the send completes and stamps
+        // last_pushed_at.
+        let completed_at = tokio::time::Instant::now();
+        gate.add_permits(1);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // The next event's wake respects the floor from the completed
+        // send.
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let min_interval = state.config.min_interval_secs;
+        assert!(
+            recorded[1].at.duration_since(completed_at)
+                >= std::time::Duration::from_secs(min_interval),
+            "the wake after a completed send must sit behind the floor"
+        );
+    }
+
+    /// Dispatch is scoped to the relay the event arrived on: an event
+    /// seen on relay A wakes nobody whose only subscription for the
+    /// tag names relay B — a registered relay is not an oracle over
+    /// other relays' devices.
+    #[tokio::test(start_paused = true)]
+    async fn an_event_on_one_relay_does_not_wake_another_relays_device() {
+        let (state, tx, wakes) = setup(vec![]);
+        let encrypted =
+            crypto::encrypt_for_storage(b"\x0c\x0d", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .seed_registration(
+                "dev2",
+                &encrypted,
+                &[("tag-a".to_string(), RELAY_B.to_string())],
+                100,
+            )
+            .unwrap();
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        {
+            let recorded = wakes.lock().unwrap();
+            // dev1 (subscribed via relay A) woke; dev2 (relay B only)
+            // did not.
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].token, "0a0b");
+        }
+        // The same event arriving via relay B wakes dev2.
+        send(&tx, "tag-a", RELAY_B).await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].token, "0c0d");
+    }
+
+    /// APNs 410 means the token is dead: the registration is deleted
+    /// and no further wakes go to it.
+    #[tokio::test(start_paused = true)]
+    async fn gone_deletes_the_registration() {
+        let (state, tx, wakes) = setup(vec![PushResult::Gone]);
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+        assert!(state.store.devices_for_tag_on_relay("tag-a", RELAY_A).unwrap().is_empty());
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+    }
+
+    /// A transient APNs refusal (429/503/403) earns exactly one retry
+    /// — a second refusal is final, never a loop — and the retry goes
+    /// through the same floor-and-jitter scheduling as a fresh event:
+    /// it lands no earlier than min_interval after the failed attempt,
+    /// never on a flat synchronized tick.
+    #[tokio::test(start_paused = true)]
+    async fn a_transient_refusal_earns_exactly_one_jittered_retry() {
+        let (state, tx, wakes) = setup(vec![
+            PushResult::Retry("APNs 503".into(), None),
+            PushResult::Retry("APNs 503 again".into(), None),
+        ]);
+        send(&tx, "tag-a", RELAY_A).await;
+        // First attempt within jitter (≤15s). The retry may ALSO have
+        // fired by now — with a small first jitter, floor (5s) + retry
+        // jitter can land inside this window — so this checkpoint
+        // asserts only that the first attempt happened; the exact
+        // count and spacing are judged at the final checkpoint.
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert!(!wakes.lock().unwrap().is_empty());
+        // …its one retry lands within floor (5s) + jitter (≤15s)…
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        {
+            let recorded = wakes.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            let min_interval = state.config.min_interval_secs;
+            assert!(
+                recorded[1].at.duration_since(recorded[0].at)
+                    >= std::time::Duration::from_secs(min_interval),
+                "the retry must respect the floor measured from the failed attempt"
+            );
+        }
+        // …and the second refusal earns nothing further.
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 2);
+    }
+
+    /// A FINAL failure (an APNs 400 for a bad-but-not-410 token, say)
+    /// stamps the attempt time like a success would: the next event
+    /// for that (device, tag) sits behind the floor instead of firing
+    /// one outbound request per relay event forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_attempt_still_arms_the_floor() {
+        let (state, tx, wakes) =
+            setup(vec![PushResult::Error("APNs 400: BadDeviceToken".into())]);
+        send(&tx, "tag-a", RELAY_A).await;
+        // Past max jitter: the failing attempt has fired (and settled).
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+        let failed_at = wakes.lock().unwrap()[0].at;
+
+        // The next event must wait out the floor measured from the
+        // FAILED attempt — an Error outcome is still an attempt.
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let min_interval = state.config.min_interval_secs;
+        assert!(
+            recorded[1].at.duration_since(failed_at)
+                >= std::time::Duration::from_secs(min_interval),
+            "the attempt after a failure must sit behind the floor"
+        );
+    }
+
+    /// A Retry-After longer than the normal floor-plus-jitter defers
+    /// the one retry to the server's ask; the cap and the
+    /// floor-preserving direction live in the pure helper below.
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_defers_the_retry_beyond_the_normal_schedule() {
+        let (_state, tx, wakes) = setup(vec![PushResult::Retry(
+            "APNs 429".into(),
+            Some(std::time::Duration::from_secs(60)),
+        )]);
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+        let refused_at = wakes.lock().unwrap()[0].at;
+
+        // Well past the normal floor (5s) + jitter (≤15s), still
+        // inside the server's 60s ask: no retry yet.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1, "the retry must honor Retry-After");
+
+        tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            recorded[1].at.duration_since(refused_at) >= std::time::Duration::from_secs(60),
+            "the retry lands no earlier than the server asked"
+        );
+    }
+
+    /// The scheduling decision: Retry-After may only lengthen the
+    /// normal delay, never shorten it below the privacy floor, and an
+    /// hour-long header is capped rather than obeyed.
+    #[test]
+    fn retry_after_lengthens_but_never_shortens_and_is_capped() {
+        let normal = Duration::from_secs(12);
+        assert_eq!(retry_delay(normal, None), normal);
+        // Shorter than the schedule: the floor wins.
+        assert_eq!(retry_delay(normal, Some(Duration::from_secs(1))), normal);
+        // Longer: the server's ask wins.
+        assert_eq!(
+            retry_delay(normal, Some(Duration::from_secs(60))),
+            Duration::from_secs(60)
+        );
+        // Absurd: capped at five minutes.
+        assert_eq!(retry_delay(normal, Some(Duration::from_secs(3600))), RETRY_AFTER_CAP);
+        // A capped ask still never undercuts a longer schedule.
+        assert_eq!(
+            retry_delay(Duration::from_secs(400), Some(Duration::from_secs(3600))),
+            Duration::from_secs(400)
+        );
+    }
+
+    /// The collapse id is stable within an epoch (collapse must work
+    /// across a day of undelivered pushes) and rotates across epochs
+    /// (Apple must not get a permanent per-conversation label). Pinned
+    /// epochs, so the test is deterministic.
+    #[test]
+    fn collapse_ids_are_stable_within_an_epoch_and_rotate_across() {
+        let state = testutil::make_state(testutil::test_config());
+        let dispatcher: Dispatcher<RecordingSink> = Dispatcher::new(state, None);
+        let today = dispatcher.collapse_id("dev1", "tag-a", 20_000);
+        assert_eq!(today, dispatcher.collapse_id("dev1", "tag-a", 20_000));
+        assert_eq!(today.len(), 16);
+        // A new epoch is a new label; so is a different conversation.
+        assert_ne!(today, dispatcher.collapse_id("dev1", "tag-a", 20_001));
+        assert_ne!(today, dispatcher.collapse_id("dev2", "tag-a", 20_000));
+        assert_ne!(today, dispatcher.collapse_id("dev1", "tag-b", 20_000));
+    }
+
+    /// The epoch is a day counter: linkage across pushes is bounded to
+    /// a day-sized window.
+    #[test]
+    fn the_collapse_epoch_is_a_day() {
+        assert_eq!(collapse_epoch(0), 0);
+        assert_eq!(collapse_epoch(86_399), 0);
+        assert_eq!(collapse_epoch(86_400), 1);
+        assert_eq!(collapse_epoch(1_755_000_000), 1_755_000_000 / 86_400);
+    }
+
+    /// The cross-relay guard's headline case: a device subscribed to
+    /// one tag via TWO relays. The event arrives via relay A and wakes
+    /// the device once; when relay B replays the SAME event well past
+    /// the min-interval floor (a reconnect lookback can reach back ten
+    /// minutes), the (event, device) guard suppresses the re-wake. A
+    /// genuinely new event via relay B still wakes — the guard is
+    /// per event, never per-relay suppression.
+    #[tokio::test(start_paused = true)]
+    async fn the_same_event_via_a_second_relay_does_not_wake_twice() {
+        let (state, tx, wakes) = setup(vec![]);
+        let encrypted =
+            crypto::encrypt_for_storage(b"\x0a\x0b", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .seed_registration(
+                "dev1",
+                &encrypted,
+                &[
+                    ("tag-a".to_string(), RELAY_A.to_string()),
+                    ("tag-a".to_string(), RELAY_B.to_string()),
+                ],
+                100,
+            )
+            .unwrap();
+        send_event(&tx, "tag-a", RELAY_A, "evt-mirrored").await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+
+        // Well past the floor (5s) and the push itself, well inside
+        // the 900s guard window: relay B delivers its copy.
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        send_event(&tx, "tag-a", RELAY_B, "evt-mirrored").await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        assert_eq!(
+            wakes.lock().unwrap().len(),
+            1,
+            "the same event via another relay must not wake the device twice"
+        );
+
+        // A NEW event via relay B wakes: the guard keys on the event,
+        // not on the relay.
+        send_event(&tx, "tag-a", RELAY_B, "evt-genuinely-new").await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 2);
+    }
+
+    /// The correctness counter-case that rules out a shared per-event
+    /// LRU: two devices on the same tag, each subscribed via a
+    /// DIFFERENT relay. The event via relay A wakes only relay A's
+    /// device (relay-scoped dispatch); the same event via relay B must
+    /// still wake relay B's device — its (event, device) pair is
+    /// fresh, and relay A's copy owes it nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_b_only_device_is_never_suppressed_by_relay_as_copy() {
+        let (state, tx, wakes) = setup(vec![]);
+        let encrypted =
+            crypto::encrypt_for_storage(b"\x0c\x0d", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .seed_registration(
+                "dev2",
+                &encrypted,
+                &[("tag-a".to_string(), RELAY_B.to_string())],
+                100,
+            )
+            .unwrap();
+        send_event(&tx, "tag-a", RELAY_A, "evt-mirrored").await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        {
+            let recorded = wakes.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].token, "0a0b", "only relay A's device wakes via relay A");
+        }
+        send_event(&tx, "tag-a", RELAY_B, "evt-mirrored").await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "relay B's device is owed its wake");
+        assert_eq!(recorded[1].token, "0c0d");
+    }
+
+    /// Past the guard's TTL the record is gone and the replayed event
+    /// wakes again — the residual duplicate beyond the 900s horizon is
+    /// accepted and bounded by the min-interval floor. (Inside the
+    /// horizon the guard makes the duplicate impossible; the watcher's
+    /// lookback cannot replay anything older than 600s anyway.)
+    #[tokio::test(start_paused = true)]
+    async fn the_guard_expires_after_the_ttl() {
+        let (state, tx, wakes) = setup(vec![]);
+        let encrypted =
+            crypto::encrypt_for_storage(b"\x0a\x0b", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .seed_registration(
+                "dev1",
+                &encrypted,
+                &[
+                    ("tag-a".to_string(), RELAY_A.to_string()),
+                    ("tag-a".to_string(), RELAY_B.to_string()),
+                ],
+                100,
+            )
+            .unwrap();
+        send_event(&tx, "tag-a", RELAY_A, "evt-ancient").await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+
+        // Past the 900s retention: the (event, device) record has
+        // expired.
+        tokio::time::sleep(std::time::Duration::from_secs(901)).await;
+        send_event(&tx, "tag-a", RELAY_B, "evt-ancient").await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        assert_eq!(
+            wakes.lock().unwrap().len(),
+            2,
+            "past the TTL the guard no longer suppresses; the floor bounds the residual"
+        );
+    }
+
+    /// An unregister during the jitter delay means silence, not a push
+    /// to a deleted registration.
+    #[tokio::test(start_paused = true)]
+    async fn unregistering_mid_delay_cancels_the_wake() {
+        let (state, tx, wakes) = setup(vec![]);
+        // Pin a nonzero floor: a freshly stamped attempt makes the
+        // wake wait min_interval (5s), so a zero-jitter draw cannot
+        // fire the push before the delete below runs. Without this
+        // the test raced the jitter and failed one run in sixteen.
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        state.store.set_last_pushed("dev1", "tag-a", now).unwrap();
+        send(&tx, "tag-a", RELAY_A).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        state.store.delete_device("dev1").unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert!(wakes.lock().unwrap().is_empty());
+    }
+
+    /// Why the wake guard's key carries the TAG: one event can match
+    /// two of a device's conversations, and each (device, tag) owns
+    /// its own push. An (event, device) key would let the first tag's
+    /// enqueue swallow the second tag's wake outright; the tag-scoped
+    /// key gives both their push — while the mirrored-relay same-tag
+    /// case (the guard's headline, proven above) stays suppressed.
+    #[tokio::test(start_paused = true)]
+    async fn one_event_matching_two_tags_wakes_each_tag() {
+        let (state, tx, wakes) = setup(vec![]);
+        let encrypted =
+            crypto::encrypt_for_storage(b"\x0a\x0b", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .seed_registration(
+                "dev1",
+                &encrypted,
+                &[
+                    ("tag-a".to_string(), RELAY_A.to_string()),
+                    ("tag-b".to_string(), RELAY_A.to_string()),
+                ],
+                100,
+            )
+            .unwrap();
+        // The watcher matched both tags on ONE event and dispatched a
+        // wake per tag.
+        send_event(&tx, "tag-a", RELAY_A, "evt-two-tags").await;
+        send_event(&tx, "tag-b", RELAY_A, "evt-two-tags").await;
+        // Floor (5s) + jitter (≤15s) per key, plus slack.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        assert_eq!(
+            wakes.lock().unwrap().len(),
+            2,
+            "each (device, tag) is owed its own push for the one event"
+        );
+    }
+
+    /// With no push sink configured the dispatcher refuses at the
+    /// door: no store query, no guard record, no pending key, no
+    /// queue entry — the boot-time warning said it all once.
+    #[tokio::test]
+    async fn an_unconfigured_sink_short_circuits_enqueue() {
+        let state = testutil::make_state(testutil::test_config());
+        let encrypted =
+            crypto::encrypt_for_storage(b"\x0a\x0b", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .seed_registration(
+                "dev1",
+                &encrypted,
+                &[("tag-a".to_string(), RELAY_A.to_string())],
+                100,
+            )
+            .unwrap();
+
+        let dispatcher: Dispatcher<RecordingSink> = Dispatcher::new(Arc::clone(&state), None);
+        let mut queue: DelayQueue<PendingPush> = DelayQueue::new();
+        let mut pending: HashSet<(String, String)> = HashSet::new();
+        let mut recent_wakes = RecentWakes::default();
+        dispatcher.enqueue("tag-a", RELAY_A, "evt-1", &mut queue, &mut pending, &mut recent_wakes);
+        assert!(pending.is_empty(), "no pending key may be spent on an unsendable wake");
+        assert!(queue.is_empty(), "nothing may sit in the delay queue");
+        assert!(recent_wakes.set.is_empty(), "not even a guard record is spent");
+
+        // The same enqueue WITH a sink does all of that — proving the
+        // seeding above is what a configured dispatcher acts on.
+        let sink = RecordingSink {
+            wakes: Arc::new(Mutex::new(Vec::new())),
+            answers: Mutex::new(VecDeque::new()),
+            gate: None,
+        };
+        let configured = Dispatcher::new(state, Some(sink));
+        configured.enqueue("tag-a", RELAY_A, "evt-1", &mut queue, &mut pending, &mut recent_wakes);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(recent_wakes.set.len(), 1);
+    }
 }

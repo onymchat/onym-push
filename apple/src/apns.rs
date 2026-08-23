@@ -217,3 +217,50 @@ pub fn remint_permitted(last_forced: Option<Instant>, now: Instant) -> bool {
         Some(last) => now.duration_since(last) >= REMINT_FLOOR,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The full 403 path (clear cache, mint a fresh JWT, retry) needs
+    /// a live APNs and stays untested; this pins the seam it hangs on.
+    #[test]
+    fn only_403_invalidates_the_cached_bearer() {
+        assert!(status_invalidates_bearer(403));
+        for status in [200u16, 400, 404, 410, 429, 500, 503] {
+            assert!(!status_invalidates_bearer(status), "{status}");
+        }
+    }
+
+    /// Two 403s inside the floor clear the bearer once: the first is
+    /// permitted, the second (and every one after, until the floor
+    /// passes) answers without touching the cache — a genuinely bad
+    /// key must not mint one JWT per failing push.
+    #[test]
+    fn two_403s_inside_the_floor_clear_the_bearer_once() {
+        let first = Instant::now();
+        assert!(remint_permitted(None, first));
+        // The first clear stamps `first`; a 403 a minute later — and
+        // one just short of the floor — must not clear again.
+        assert!(!remint_permitted(Some(first), first + Duration::from_secs(60)));
+        assert!(!remint_permitted(Some(first), first + REMINT_FLOOR - Duration::from_secs(1)));
+        // Once the floor has passed, the next 403 may clear again.
+        assert!(remint_permitted(Some(first), first + REMINT_FLOOR));
+    }
+
+    /// Retry-After is honored only in its delta-seconds form; the
+    /// http-date form and garbage are treated as absent — the normal
+    /// floor-and-jitter schedule is always a safe answer.
+    #[test]
+    fn retry_after_parses_seconds_and_treats_the_rest_as_absent() {
+        assert_eq!(parse_retry_after(Some("30")), Some(Duration::from_secs(30)));
+        assert_eq!(parse_retry_after(Some(" 120 ")), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after(Some("0")), Some(Duration::from_secs(0)));
+        assert_eq!(parse_retry_after(None), None);
+        assert_eq!(parse_retry_after(Some("")), None);
+        assert_eq!(parse_retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
+        assert_eq!(parse_retry_after(Some("-5")), None);
+        assert_eq!(parse_retry_after(Some("soon")), None);
+        assert_eq!(parse_retry_after(Some("1.5")), None);
+    }
+}

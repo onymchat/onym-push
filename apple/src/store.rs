@@ -374,4 +374,436 @@ impl Store {
         )?;
         Ok(inserted == 1)
     }
+
+    /// Test-only seeding: the full upsert with a fresh throwaway
+    /// signature, an unbounded global cap, and no exempt relay — for
+    /// tests exercising something other than the cap or the claim.
+    #[cfg(test)]
+    pub fn seed_registration(
+        &self,
+        device_id: &str,
+        encrypted_token: &[u8],
+        subs: &[(String, String)],
+        now: i64,
+    ) -> Result<(), Error> {
+        self.upsert_registration(
+            device_id,
+            encrypted_token,
+            subs,
+            now,
+            &uuid::Uuid::new_v4().to_string(),
+            i64::MIN,
+            usize::MAX,
+            "",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+        entries.iter().map(|(t, r)| (t.to_string(), r.to_string())).collect()
+    }
+
+    #[test]
+    fn registration_is_a_replace_all_upsert() {
+        let store = Store::in_memory().unwrap();
+        store
+            .seed_registration("dev1", b"enc1", &pairs(&[("tag-a", "wss://r1"), ("tag-b", "wss://r1")]), 100)
+            .unwrap();
+        // Rotation: a later registration with a different tag set fully
+        // replaces the earlier one — no stale tags survive.
+        store
+            .seed_registration("dev1", b"enc2", &pairs(&[("tag-c", "wss://r2")]), 200)
+            .unwrap();
+
+        let map = store.relays_with_tags().unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["wss://r2"].iter().collect::<Vec<_>>(), ["tag-c"]);
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap().is_empty());
+        let devices = store.devices_for_tag_on_relay("tag-c", "wss://r2").unwrap();
+        assert_eq!(devices, vec![("dev1".to_string(), b"enc2".to_vec())]);
+    }
+
+    #[test]
+    fn empty_subscriptions_keep_the_device_but_watch_nothing() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"enc", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.seed_registration("dev1", b"enc", &[], 200).unwrap();
+        assert!(store.relays_with_tags().unwrap().is_empty());
+        // The device row survives, so a later registration is an
+        // update, not a new device.
+        assert!(store.delete_device("dev1").unwrap());
+    }
+
+    #[test]
+    fn deletion_cascades_and_is_idempotent() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"enc", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.set_last_pushed("dev1", "tag-a", 150).unwrap();
+        assert!(store.delete_device("dev1").unwrap());
+        assert!(!store.delete_device("dev1").unwrap());
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap().is_empty());
+        assert_eq!(store.last_pushed_at("dev1", "tag-a").unwrap(), 0);
+    }
+
+    #[test]
+    fn dropped_tags_lose_their_push_bookkeeping() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"enc", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.set_last_pushed("dev1", "tag-a", 150).unwrap();
+        store.seed_registration("dev1", b"enc", &pairs(&[("tag-b", "wss://r1")]), 200).unwrap();
+        assert_eq!(store.last_pushed_at("dev1", "tag-a").unwrap(), 0);
+    }
+
+    /// The dispatch lookup answers only devices whose subscription
+    /// names BOTH the tag and the relay the event arrived on.
+    #[test]
+    fn device_lookup_is_scoped_to_the_relay() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"e1", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.seed_registration("dev2", b"e2", &pairs(&[("tag-a", "wss://r2")]), 100).unwrap();
+        assert_eq!(
+            store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap(),
+            vec![("dev1".to_string(), b"e1".to_vec())]
+        );
+        assert_eq!(
+            store.devices_for_tag_on_relay("tag-a", "wss://r2").unwrap(),
+            vec![("dev2".to_string(), b"e2".to_vec())]
+        );
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r3").unwrap().is_empty());
+    }
+
+    #[test]
+    fn relays_union_their_tags_across_devices() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"e1", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store
+            .seed_registration("dev2", b"e2", &pairs(&[("tag-b", "wss://r1"), ("tag-b", "wss://r2")]), 100)
+            .unwrap();
+        let map = store.relays_with_tags().unwrap();
+        assert_eq!(map["wss://r1"].len(), 2);
+        assert_eq!(map["wss://r2"].len(), 1);
+        assert_eq!(
+            store.distinct_relays().unwrap().into_iter().collect::<Vec<_>>(),
+            ["wss://r1", "wss://r2"]
+        );
+    }
+
+    #[test]
+    fn stale_devices_are_swept_and_refreshes_protect_them() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("old", b"e1", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        store.seed_registration("live", b"e2", &pairs(&[("tag-b", "wss://r1")]), 100).unwrap();
+        // A re-registration bumps refreshed_at, which is the liveness
+        // signal the sweep keys on.
+        store.seed_registration("live", b"e2", &pairs(&[("tag-b", "wss://r1")]), 500).unwrap();
+        assert_eq!(store.delete_stale(400).unwrap(), 1);
+        assert!(store.devices_for_tag_on_relay("tag-a", "wss://r1").unwrap().is_empty());
+        assert_eq!(store.devices_for_tag_on_relay("tag-b", "wss://r1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn signatures_are_single_use_and_the_table_stays_bounded() {
+        let store = Store::in_memory().unwrap();
+        assert!(store.claim_signature("sig-a", 100, 0).unwrap());
+        // A replay presents the same signature bytes.
+        assert!(!store.claim_signature("sig-a", 101, 0).unwrap());
+        assert!(store.claim_signature("sig-b", 102, 0).unwrap());
+        // Entries older than the retention cutoff are swept — and a
+        // swept signature is claimable again, which is safe because the
+        // skew check refuses anything that old before this is reached.
+        assert!(store.claim_signature("sig-a", 1000, 999).unwrap());
+    }
+
+    /// The global cap measures the pool an upsert would LEAVE, not the
+    /// union with what the device is giving up: a device rotating all
+    /// its relays near capacity is not charged for the old set.
+    #[test]
+    fn rotation_near_the_global_cap_succeeds() {
+        let store = Store::in_memory().unwrap();
+        // Cap 2, no exempt relay. devA fills the pool with X and Y.
+        store
+            .upsert_registration(
+                "devA",
+                b"e1",
+                &pairs(&[("tag-a", "wss://x"), ("tag-a", "wss://y")]),
+                100,
+                "sig-1",
+                0,
+                2,
+                "",
+            )
+            .unwrap();
+        // Rotating to Z and W stays within the cap: the pool after is
+        // {Z, W}, not {X, Y, Z, W}.
+        store
+            .upsert_registration(
+                "devA",
+                b"e1",
+                &pairs(&[("tag-a", "wss://z"), ("tag-a", "wss://w")]),
+                200,
+                "sig-2",
+                0,
+                2,
+                "",
+            )
+            .unwrap();
+        assert_eq!(
+            store.distinct_relays().unwrap().into_iter().collect::<Vec<_>>(),
+            vec!["wss://w".to_string(), "wss://z".to_string()]
+        );
+    }
+
+    /// An over-cap upsert rolls back COMPLETELY: no device row, no
+    /// partial subscriptions, and — because the session claim lives in
+    /// the same transaction — the signature stays unclaimed, so the
+    /// identical retry succeeds once room exists.
+    #[test]
+    fn an_over_cap_upsert_leaves_no_partial_rows() {
+        let store = Store::in_memory().unwrap();
+        store
+            .upsert_registration(
+                "devA",
+                b"e1",
+                &pairs(&[("tag-a", "wss://x")]),
+                100,
+                "sig-a",
+                0,
+                1,
+                "",
+            )
+            .unwrap();
+        let refused = store.upsert_registration(
+            "devB",
+            b"e2",
+            &pairs(&[("tag-b", "wss://y"), ("tag-b", "wss://z")]),
+            100,
+            "sig-b",
+            0,
+            1,
+            "",
+        );
+        assert!(matches!(refused, Err(Error::Capacity(_))));
+        // The store is exactly as it was before the refusal.
+        assert_eq!(
+            store.distinct_relays().unwrap().into_iter().collect::<Vec<_>>(),
+            vec!["wss://x".to_string()]
+        );
+        assert!(store.devices_for_tag_on_relay("tag-b", "wss://y").unwrap().is_empty());
+        assert!(!store.delete_device("devB").unwrap(), "no devB row may exist");
+        // devA leaves; the identical retry — same signature — succeeds,
+        // proving the rollback un-claimed it.
+        assert!(store.delete_device("devA").unwrap());
+        store
+            .upsert_registration(
+                "devB",
+                b"e2",
+                &pairs(&[("tag-b", "wss://y"), ("tag-b", "wss://z")]),
+                100,
+                "sig-b",
+                0,
+                2,
+                "",
+            )
+            .unwrap();
+    }
+
+    /// The exempt (default) relay never counts against the global cap,
+    /// and a replayed signature is refused by the same transaction.
+    #[test]
+    fn the_exempt_relay_is_free_and_signatures_claim_once() {
+        let store = Store::in_memory().unwrap();
+        store
+            .upsert_registration(
+                "devA",
+                b"e1",
+                &pairs(&[("tag-a", "wss://default")]),
+                100,
+                "sig-a",
+                0,
+                0,
+                "wss://default",
+            )
+            .unwrap();
+        let replay = store.upsert_registration(
+            "devA",
+            b"e1",
+            &pairs(&[("tag-a", "wss://default")]),
+            100,
+            "sig-a",
+            0,
+            0,
+            "wss://default",
+        );
+        assert!(matches!(replay, Err(Error::SignatureInvalid(_))));
+    }
+
+    /// One device's paths on a host do not bar another device from the
+    /// same host: the per-host URL cap is per DEVICE (enforced in the
+    /// handler), so the store accepts a second device's URL on a host
+    /// someone else already filled — only the global URL budget can
+    /// refuse it. This is what makes four fabricated registrations
+    /// unable to block a popular relay host for everyone.
+    #[test]
+    fn another_devices_paths_do_not_block_a_host() {
+        let store = Store::in_memory().unwrap();
+        let four_paths: Vec<(String, String)> = (1..=4)
+            .map(|i| ("tag-a".to_string(), format!("wss://relay.example.com/{i}")))
+            .collect();
+        store
+            .upsert_registration("devA", b"e1", &four_paths, 100, "sig-a", 0, 50, "")
+            .unwrap();
+        // All four URLs are watched: paths are genuinely different
+        // endpoints, each holding a socket.
+        assert_eq!(store.distinct_relays().unwrap().len(), 4);
+        // A fifth URL on the same host, from a DIFFERENT device: fine.
+        let fifth = pairs(&[("tag-b", "wss://relay.example.com/5")]);
+        store
+            .upsert_registration("devB", b"e2", &fifth, 100, "sig-b", 0, 50, "")
+            .unwrap();
+        assert_eq!(store.distinct_relays().unwrap().len(), 5);
+    }
+
+    /// The global cap is URL-denominated, because sockets are per URL:
+    /// two paths on one host are two of the pool, not one.
+    #[test]
+    fn the_global_cap_counts_urls_not_hosts() {
+        let store = Store::in_memory().unwrap();
+        let two_paths = pairs(&[
+            ("tag-a", "wss://relay.example.com/1"),
+            ("tag-a", "wss://relay.example.com/2"),
+        ]);
+        let refused = store.upsert_registration(
+            "devA", b"e1", &two_paths, 100, "sig-a", 0, 1, "",
+        );
+        assert!(matches!(refused, Err(Error::Capacity(_))));
+        store
+            .upsert_registration("devA", b"e1", &two_paths, 100, "sig-a", 0, 2, "")
+            .unwrap();
+    }
+
+    /// The grandfather clause. A pool can exceed the cap only from the
+    /// outside — the operator lowering it — and the devices inside
+    /// must not be starved for it: a refresh that leaves the pool no
+    /// larger always succeeds, a shrink succeeds, and only net growth
+    /// is refused. The invariant: an over-cap pool can only shrink or
+    /// hold, never grow.
+    #[test]
+    fn an_over_cap_pool_can_hold_or_shrink_but_never_grow() {
+        let store = Store::in_memory().unwrap();
+        let three = pairs(&[
+            ("tag-a", "wss://x"),
+            ("tag-a", "wss://y"),
+            ("tag-a", "wss://z"),
+        ]);
+        // devA registers three relays under a generous cap; the
+        // operator then lowers the cap to 2 (modeled by passing 2
+        // below). The pool is now over cap through no fault of devA's.
+        store.upsert_registration("devA", b"e1", &three, 100, "sig-1", 0, 50, "").unwrap();
+
+        // A pure refresh — the identical set — succeeds under the
+        // lowered cap: the pool holds at 3.
+        store.upsert_registration("devA", b"e1", &three, 200, "sig-2", 0, 2, "").unwrap();
+        assert_eq!(store.distinct_relays().unwrap().len(), 3);
+
+        // A swap that does not net-grow (still three URLs) succeeds.
+        let swapped = pairs(&[
+            ("tag-a", "wss://x"),
+            ("tag-a", "wss://y"),
+            ("tag-a", "wss://w"),
+        ]);
+        store.upsert_registration("devA", b"e1", &swapped, 300, "sig-3", 0, 2, "").unwrap();
+        assert_eq!(store.distinct_relays().unwrap().len(), 3);
+
+        // Net growth is refused — for devA itself and for a stranger —
+        // and the refusal claims nothing.
+        let four = pairs(&[
+            ("tag-a", "wss://x"),
+            ("tag-a", "wss://y"),
+            ("tag-a", "wss://w"),
+            ("tag-a", "wss://v"),
+        ]);
+        let refused =
+            store.upsert_registration("devA", b"e1", &four, 400, "sig-4", 0, 2, "");
+        assert!(matches!(refused, Err(Error::Capacity(_))));
+        let stranger = pairs(&[("tag-b", "wss://v")]);
+        let refused =
+            store.upsert_registration("devB", b"e2", &stranger, 400, "sig-5", 0, 2, "");
+        assert!(matches!(refused, Err(Error::Capacity(_))));
+        assert_eq!(store.distinct_relays().unwrap().len(), 3);
+        assert!(!store.delete_device("devB").unwrap(), "no devB row may exist");
+        // The refused signature stays claimable: the same bytes
+        // succeed once the pool has room.
+        store.delete_device("devA").unwrap();
+        store.upsert_registration("devB", b"e2", &stranger, 500, "sig-5", 0, 2, "").unwrap();
+
+        // A shrink from over cap succeeds even while still over it.
+        let store = Store::in_memory().unwrap();
+        store.upsert_registration("devC", b"e3", &three, 100, "sig-6", 0, 50, "").unwrap();
+        let two = pairs(&[("tag-a", "wss://x"), ("tag-a", "wss://y")]);
+        store.upsert_registration("devC", b"e3", &two, 200, "sig-7", 0, 1, "").unwrap();
+        assert_eq!(store.distinct_relays().unwrap().len(), 2);
+    }
+
+    /// A panic while the store lock is held must not poison every
+    /// later request: the lock helper recovers the connection (an open
+    /// transaction would have rolled back when its guard dropped), and
+    /// ordinary operations keep working.
+    #[test]
+    fn a_poisoned_lock_recovers_instead_of_bricking_the_store() {
+        let store = Store::in_memory().unwrap();
+        store.seed_registration("dev1", b"e1", &pairs(&[("tag-a", "wss://r1")]), 100).unwrap();
+        let result = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = store.lock();
+                    panic!("a request panics while holding the store");
+                })
+                .join()
+        });
+        assert!(result.is_err(), "the panic must have happened");
+        // The mutex is now poisoned; every operation still works.
+        assert_eq!(store.relays_with_tags().unwrap().len(), 1);
+        store.seed_registration("dev2", b"e2", &pairs(&[("tag-b", "wss://r2")]), 200).unwrap();
+        assert_eq!(store.distinct_relays().unwrap().len(), 2);
+        assert!(store.delete_device("dev1").unwrap());
+    }
+
+    /// The default relay is exempt by exact URL: the configured URL
+    /// costs nothing, but a path variant on the same host is an
+    /// ordinary URL that counts against every cap.
+    #[test]
+    fn the_exempt_relay_is_exempt_by_url_not_host() {
+        let store = Store::in_memory().unwrap();
+        // The exact default URL fits a zero-size pool.
+        store
+            .upsert_registration(
+                "devA",
+                b"e1",
+                &pairs(&[("tag-a", "wss://default")]),
+                100,
+                "sig-a",
+                0,
+                0,
+                "wss://default",
+            )
+            .unwrap();
+        // A path variant does not: it is one more socket to hold, and
+        // exempting the whole host would let paths on the default host
+        // bypass the pool bound entirely.
+        let refused = store.upsert_registration(
+            "devB",
+            b"e2",
+            &pairs(&[("tag-a", "wss://default/sub")]),
+            100,
+            "sig-b",
+            0,
+            0,
+            "wss://default",
+        );
+        assert!(matches!(refused, Err(Error::Capacity(_))));
+    }
 }

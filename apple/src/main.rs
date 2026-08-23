@@ -17,6 +17,8 @@ mod error;
 mod payload;
 mod ssrf;
 mod store;
+#[cfg(test)]
+mod testutil;
 mod util;
 mod watcher;
 
