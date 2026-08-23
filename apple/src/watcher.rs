@@ -211,7 +211,10 @@ async fn run_relay(
             let addrs = match ssrf::resolves_publicly(&url).await {
                 Ok(addrs) => addrs,
                 Err(e) => {
-                    tracing::warn!(error = %e, "relay failed the connect-time address check");
+                    // Debug, not warn: the error names the relay's
+                    // host, and registered relays stay out of logs at
+                    // the default level like tags do.
+                    tracing::debug!(error = %e, "relay failed the connect-time address check");
                     coverage_lost_at.get_or_insert_with(unix_now);
                     backoff_secs = sleep_backoff(backoff_secs).await;
                     continue;
