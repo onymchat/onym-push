@@ -759,6 +759,33 @@ mod tests {
         assert_eq!(wakes.lock().unwrap().len(), 2);
     }
 
+    /// The collapse key is stable within an epoch (collapse must work
+    /// across a day of undelivered pushes) and rotates across epochs
+    /// (Google must not get a permanent per-conversation label). Pinned
+    /// epochs, so the test is deterministic.
+    #[test]
+    fn collapse_keys_are_stable_within_an_epoch_and_rotate_across() {
+        let state = testutil::make_state(testutil::test_config());
+        let dispatcher: Dispatcher<RecordingSink> = Dispatcher::new(state, None);
+        let today = dispatcher.collapse_id("dev1", "tag-a", 20_000);
+        assert_eq!(today, dispatcher.collapse_id("dev1", "tag-a", 20_000));
+        assert_eq!(today.len(), 16);
+        // A new epoch is a new label; so is a different conversation.
+        assert_ne!(today, dispatcher.collapse_id("dev1", "tag-a", 20_001));
+        assert_ne!(today, dispatcher.collapse_id("dev2", "tag-a", 20_000));
+        assert_ne!(today, dispatcher.collapse_id("dev1", "tag-b", 20_000));
+    }
+
+    /// The epoch is a day counter: linkage across pushes is bounded to
+    /// a day-sized window.
+    #[test]
+    fn the_collapse_epoch_is_a_day() {
+        assert_eq!(collapse_epoch(0), 0);
+        assert_eq!(collapse_epoch(86_399), 0);
+        assert_eq!(collapse_epoch(86_400), 1);
+        assert_eq!(collapse_epoch(1_755_000_000), 1_755_000_000 / 86_400);
+    }
+
     /// An unregister during the jitter delay means silence, not a push
     /// to a deleted registration.
     #[tokio::test(start_paused = true)]

@@ -261,4 +261,31 @@ mod tests {
         let _ = auth.access_token().await.unwrap();
         assert_eq!(exchanges.load(Ordering::SeqCst), 2);
     }
+
+    /// Two auth failures inside the floor discard the bearer once: a
+    /// second invalidate inside the window is a no-op, so a genuinely
+    /// bad key does not run one token exchange per failing push.
+    #[tokio::test]
+    async fn a_second_invalidation_inside_the_floor_is_a_no_op() {
+        let (token_uri, exchanges) = spawn_token_endpoint().await;
+        let auth =
+            GoogleAuth::new(crate::testutil::test_sa_key(token_uri), SCOPE_FCM).unwrap();
+        let _ = auth.access_token().await.unwrap();
+        auth.invalidate().await;
+        auth.invalidate().await;
+        let _ = auth.access_token().await.unwrap();
+        // One initial exchange, one after the (single effective)
+        // invalidation — the second invalidate cleared nothing.
+        assert_eq!(exchanges.load(Ordering::SeqCst), 2);
+
+        // The pure helper pins the window's edges.
+        let first = Instant::now();
+        assert!(invalidate_permitted(None, first));
+        assert!(!invalidate_permitted(Some(first), first + Duration::from_secs(60)));
+        assert!(!invalidate_permitted(
+            Some(first),
+            first + INVALIDATE_FLOOR - Duration::from_secs(1)
+        ));
+        assert!(invalidate_permitted(Some(first), first + INVALIDATE_FLOOR));
+    }
 }

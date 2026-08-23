@@ -1018,22 +1018,23 @@ mod tests {
     async fn only_watched_tags_dispatch_and_only_once_per_event() {
         let (tx, mut rx) = mpsc::channel(16);
         let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let mut drops: u64 = 0;
         let watched: BTreeSet<String> = ["aa".to_string()].into();
 
         // A tag outside the filter set must not wake anyone — a relay
         // answering outside its filter doesn't get to use another
         // relay's tags.
-        handle_event(&event("e1", &["zz", "aa"]), RELAY, &watched, &tx, &seen).await;
+        handle_event(&event("e1", &["zz", "aa"]), RELAY, &watched, &tx, &seen, &mut drops);
         assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string()));
         assert!(rx.try_recv().is_err());
 
         // The same event id again (a replay on this connection) is a
         // no-op.
-        handle_event(&event("e1", &["aa"]), RELAY, &watched, &tx, &seen).await;
+        handle_event(&event("e1", &["aa"]), RELAY, &watched, &tx, &seen, &mut drops);
         assert!(rx.try_recv().is_err());
 
         // A fresh event dispatches again.
-        handle_event(&event("e2", &["aa"]), RELAY, &watched, &tx, &seen).await;
+        handle_event(&event("e2", &["aa"]), RELAY, &watched, &tx, &seen, &mut drops);
         assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string()));
     }
 
@@ -1044,14 +1045,15 @@ mod tests {
     async fn an_unmatched_event_does_not_consume_a_seen_slot() {
         let (tx, mut rx) = mpsc::channel(16);
         let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let mut drops: u64 = 0;
         let watched: BTreeSet<String> = ["aa".to_string()].into();
 
         // Same id, no matching tag: ignored AND unremembered.
-        handle_event(&event("e1", &["zz"]), RELAY, &watched, &tx, &seen).await;
+        handle_event(&event("e1", &["zz"]), RELAY, &watched, &tx, &seen, &mut drops);
         assert!(rx.try_recv().is_err());
 
         // The real event with that id still dispatches.
-        handle_event(&event("e1", &["aa"]), RELAY, &watched, &tx, &seen).await;
+        handle_event(&event("e1", &["aa"]), RELAY, &watched, &tx, &seen, &mut drops);
         assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string()));
     }
 
@@ -1059,6 +1061,7 @@ mod tests {
     async fn non_event_messages_are_ignored() {
         let (tx, mut rx) = mpsc::channel(16);
         let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let mut drops: u64 = 0;
         let watched: BTreeSet<String> = ["aa".to_string()].into();
         for junk in [
             r#"["EOSE","push"]"#,
@@ -1069,7 +1072,7 @@ mod tests {
             // Wrong subscription id: not this watcher's stream.
             r#"["EVENT","other",{"id":"e9","tags":[["t","aa"]]}]"#,
         ] {
-            handle_event(junk, RELAY, &watched, &tx, &seen).await;
+            handle_event(junk, RELAY, &watched, &tx, &seen, &mut drops);
         }
         assert!(rx.try_recv().is_err());
     }
@@ -1081,18 +1084,19 @@ mod tests {
     async fn a_wrong_kind_event_does_not_dispatch() {
         let (tx, mut rx) = mpsc::channel(16);
         let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let mut drops: u64 = 0;
         let watched: BTreeSet<String> = ["aa".to_string()].into();
         for wrong in [
             r#"["EVENT","push",{"id":"w1","kind":1,"tags":[["t","aa"]]}]"#,
             r#"["EVENT","push",{"id":"w2","kind":30023,"tags":[["t","aa"]]}]"#,
             r#"["EVENT","push",{"id":"w3","tags":[["t","aa"]]}]"#, // no kind at all
         ] {
-            handle_event(wrong, RELAY, &watched, &tx, &seen).await;
+            handle_event(wrong, RELAY, &watched, &tx, &seen, &mut drops);
         }
         assert!(rx.try_recv().is_err());
         // The same tag on a real inbox kind still dispatches — and the
         // wrong-kind events above consumed no dedupe slot.
-        handle_event(&event("w1", &["aa"]), RELAY, &watched, &tx, &seen).await;
+        handle_event(&event("w1", &["aa"]), RELAY, &watched, &tx, &seen, &mut drops);
         assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string()));
     }
 
@@ -1102,12 +1106,71 @@ mod tests {
     async fn liveness_credit_requires_a_well_formed_frame() {
         let (tx, _rx) = mpsc::channel(16);
         let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let mut drops: u64 = 0;
         let watched: BTreeSet<String> = ["aa".to_string()].into();
-        assert!(handle_event(r#"["EOSE","push"]"#, RELAY, &watched, &tx, &seen).await);
-        assert!(handle_event(&event("e1", &["aa"]), RELAY, &watched, &tx, &seen).await);
-        assert!(!handle_event("not json", RELAY, &watched, &tx, &seen).await);
-        assert!(!handle_event(r#"{"not":"an array"}"#, RELAY, &watched, &tx, &seen).await);
-        assert!(!handle_event("[]", RELAY, &watched, &tx, &seen).await);
+        assert!(handle_event(r#"["EOSE","push"]"#, RELAY, &watched, &tx, &seen, &mut drops));
+        assert!(handle_event(&event("e1", &["aa"]), RELAY, &watched, &tx, &seen, &mut drops));
+        assert!(!handle_event("not json", RELAY, &watched, &tx, &seen, &mut drops));
+        assert!(!handle_event(r#"{"not":"an array"}"#, RELAY, &watched, &tx, &seen, &mut drops));
+        assert!(!handle_event("[]", RELAY, &watched, &tx, &seen, &mut drops));
+    }
+
+    /// A full dispatch channel drops the wake (counted) instead of
+    /// parking the read loop; the drop is re-covered by later events
+    /// plus the dispatcher's collapse.
+    #[test]
+    fn a_full_dispatch_channel_drops_and_counts_instead_of_blocking() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let seen = Arc::new(Mutex::new(SeenEvents::default()));
+        let mut drops: u64 = 0;
+        let watched: BTreeSet<String> = ["aa".to_string()].into();
+        handle_event(&event("e1", &["aa"]), RELAY, &watched, &tx, &seen, &mut drops);
+        assert_eq!(drops, 0);
+        // The channel (capacity 1) is now full: the next matched event
+        // returns immediately, counting a drop.
+        handle_event(&event("e2", &["aa"]), RELAY, &watched, &tx, &seen, &mut drops);
+        assert_eq!(drops, 1);
+        assert_eq!(rx.try_recv().unwrap(), ("aa".to_string(), RELAY.to_string()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The backoff resets only after a session that survived: a relay
+    /// accepting the handshake and immediately closing keeps
+    /// escalating instead of earning a ~1 dial/sec loop.
+    #[test]
+    fn backoff_resets_only_after_a_surviving_session() {
+        assert_eq!(backoff_after_session(64, Duration::from_secs(0)), 64);
+        assert_eq!(
+            backoff_after_session(64, Duration::from_secs(BACKOFF_RESET_AFTER_SECS - 1)),
+            64
+        );
+        assert_eq!(
+            backoff_after_session(64, Duration::from_secs(BACKOFF_RESET_AFTER_SECS)),
+            1
+        );
+        assert_eq!(backoff_after_session(1, Duration::from_secs(3600)), 1);
+    }
+
+    /// A relay task that died (panicked) must not keep wearing a
+    /// live-looking handle: reconcile reaps the finished handle and
+    /// respawns a watcher for the still-desired relay.
+    #[tokio::test]
+    async fn reconcile_respawns_a_finished_relay_task() {
+        let state = crate::testutil::make_state(crate::testutil::test_config());
+        let (tx, _rx) = mpsc::channel(16);
+        let mut handles: HashMap<String, RelayHandle> = HashMap::new();
+        let url = state.config.default_relay.clone();
+        let (filters, _stale_rx) = watch::channel(BTreeSet::new());
+        let dead = tokio::spawn(async {});
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(dead.is_finished());
+        handles.insert(url.clone(), RelayHandle { filters, task: dead });
+
+        reconcile(&state, &tx, &mut handles);
+        let handle = handles.get(&url).expect("the default relay stays desired");
+        // The dead handle was dropped and a fresh task spawned in its
+        // place (it parks on the empty filter set, holding no socket).
+        assert!(!handle.task.is_finished(), "a fresh task must replace the dead one");
     }
 
     #[test]
