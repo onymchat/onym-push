@@ -20,7 +20,10 @@
 //! may only wake devices that registered it for the tag, never devices
 //! subscribed to the same tag on other relays. The collapse key stays
 //! (device, tag), so an event mirrored across a device's relays is
-//! still a single push.
+//! still a single push — and the (event, device) guard (`RecentWakes`)
+//! extends that across time: a copy of the same event arriving via a
+//! different relay AFTER the push fired (reconnect replay reaches back
+//! up to ten minutes) re-wakes nobody.
 //!
 //! Structure of the loop: three `select!` arms that never block each
 //! other. Matched events drain continuously; an expired queue entry
@@ -32,7 +35,7 @@
 //! during the up-to-15s send window fire a second push inside the
 //! min-interval floor.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,6 +67,75 @@ fn blocking<T>(f: impl FnOnce() -> T) -> T {
         tokio::task::block_in_place(f)
     } else {
         f()
+    }
+}
+
+/// How long an (event_id, device_id) wake record is retained. The
+/// watcher's reconnect lookback (`MAX_LOOKBACK_SECS`, 600s) is the
+/// horizon inside which another relay can replay an already-dispatched
+/// event; 900s is that horizon plus margin, so within the entire
+/// window a cross-relay duplicate can occur, the record is still held.
+const WAKE_GUARD_TTL: Duration = Duration::from_secs(900);
+
+/// Memory backstop on the guard: a flood of distinct events across a
+/// large device pool must not grow the set without bound. At ~100
+/// bytes a pair this caps the guard around 10 MB; evicting the oldest
+/// record early merely degrades that pair to the min-interval floor.
+const WAKE_GUARD_MAX: usize = 100_000;
+
+/// Time-bounded set of (event_id, device_id) pairs already enqueued
+/// for a wake — the cross-relay duplicate guard.
+///
+/// Why this granularity and not a shared event-id LRU across relay
+/// tasks: dispatch is (tag, relay)-scoped, and a shared per-event LRU
+/// would let relay A's copy of a mirrored event suppress the wake owed
+/// to a device subscribed ONLY via relay B (a review-round correctness
+/// fix keeps the watcher LRUs per relay task for exactly that reason).
+/// Keying by (event, device) suppresses only what is genuinely a
+/// duplicate: this device was already enqueued for this exact event,
+/// whichever relay carried it.
+///
+/// Pairs are recorded at ENQUEUE time, not at send time: the pending
+/// (device, tag) collapse already absorbs multiples that arrive before
+/// the push fires; what it cannot stop is a RE-enqueue after the push
+/// fired, when another relay replays the same event more than the
+/// min-interval floor later (reconnect lookback reaches back up to 10
+/// minutes). With TTL ≥ that lookback horizon, a cross-relay duplicate
+/// is structurally impossible within the whole window it can occur.
+/// TTL expiry or cap eviction degrades gracefully: any residual
+/// duplicate is still bounded by the min-interval floor.
+#[derive(Default)]
+struct RecentWakes {
+    /// Insertion-ordered records with their enqueue instants
+    /// (tokio::time::Instant, so paused-time tests exercise the TTL);
+    /// expired entries are pruned from the front on each touch.
+    order: VecDeque<(tokio::time::Instant, (String, String))>,
+    set: HashSet<(String, String)>,
+}
+
+impl RecentWakes {
+    /// True if this (event, device) pair is fresh — recorded now, wake
+    /// it. False if the pair is already held: the device was already
+    /// enqueued for this event via some relay; skip it.
+    fn check_and_record(&mut self, event_id: &str, device_id: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        // Prune expired records from the front (insertion order is
+        // time order), then enforce the hard cap.
+        while let Some((at, _)) = self.order.front() {
+            if now.duration_since(*at) >= WAKE_GUARD_TTL || self.order.len() >= WAKE_GUARD_MAX {
+                let (_, key) = self.order.pop_front().expect("front exists");
+                self.set.remove(&key);
+            } else {
+                break;
+            }
+        }
+        let key = (event_id.to_string(), device_id.to_string());
+        if self.set.contains(&key) {
+            return false;
+        }
+        self.set.insert(key.clone());
+        self.order.push_back((now, key));
+        true
     }
 }
 
@@ -117,13 +189,14 @@ impl<S: WakeSink> Dispatcher<S> {
         Self { state, fcm: fcm.map(Arc::new), collapse_kdf }
     }
 
-    /// Consume matched (tag, relay) pairs from the watcher and turn
-    /// them into delayed, collapsed pushes. Runs for the life of the
-    /// process.
-    pub async fn run(self, mut matched: tokio::sync::mpsc::Receiver<(String, String)>) {
+    /// Consume matched (tag, relay, event id) triples from the watcher
+    /// and turn them into delayed, collapsed pushes. Runs for the life
+    /// of the process.
+    pub async fn run(self, mut matched: tokio::sync::mpsc::Receiver<(String, String, String)>) {
         let this = Arc::new(self);
         let mut queue: DelayQueue<PendingPush> = DelayQueue::new();
         let mut pending: HashSet<(String, String)> = HashSet::new();
+        let mut recent_wakes = RecentWakes::default();
         let mut in_flight: JoinSet<Completed> = JoinSet::new();
         // Maps a spawned task back to its pending key, so even a task
         // that panics (JoinError carries no payload) cannot leak its
@@ -134,8 +207,15 @@ impl<S: WakeSink> Dispatcher<S> {
         loop {
             tokio::select! {
                 item = matched.recv() => {
-                    let Some((tag, relay_url)) = item else { return };
-                    this.enqueue(&tag, &relay_url, &mut queue, &mut pending);
+                    let Some((tag, relay_url, event_id)) = item else { return };
+                    this.enqueue(
+                        &tag,
+                        &relay_url,
+                        &event_id,
+                        &mut queue,
+                        &mut pending,
+                        &mut recent_wakes,
+                    );
                 }
                 Some(expired) = futures_util::StreamExt::next(&mut queue),
                     if !pending.is_empty() =>
@@ -250,8 +330,10 @@ impl<S: WakeSink> Dispatcher<S> {
         &self,
         tag: &str,
         relay_url: &str,
+        event_id: &str,
         queue: &mut DelayQueue<PendingPush>,
         pending: &mut HashSet<(String, String)>,
+        recent_wakes: &mut RecentWakes,
     ) {
         let devices = match blocking(|| self.state.store.devices_for_tag_on_relay(tag, relay_url))
         {
@@ -262,6 +344,13 @@ impl<S: WakeSink> Dispatcher<S> {
             }
         };
         for (device_id, _) in devices {
+            // The cross-relay guard: a device already enqueued for this
+            // exact event — via ANY relay — is not enqueued again. See
+            // RecentWakes for why the key is (event, device) and why
+            // recording happens here, at the enqueue decision point.
+            if !recent_wakes.check_and_record(event_id, &device_id) {
+                continue;
+            }
             self.enqueue_device(
                 device_id,
                 tag.to_string(),
