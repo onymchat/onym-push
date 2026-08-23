@@ -24,6 +24,15 @@ pub const SCOPE_FCM: &str = "https://www.googleapis.com/auth/firebase.messaging"
 /// Refresh when less than this much of the token's life remains.
 const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 
+/// Floor between forced bearer invalidations. A 401/403 discards the
+/// cached token so the retry mints a fresh one — but with a genuinely
+/// misconfigured key, discarding on EVERY failing send would run one
+/// token exchange per push against Google's endpoint (the Apple
+/// crate's TooManyProviderTokenUpdates lesson, spoken in OAuth).
+/// Within this floor an invalidation request is ignored and the send
+/// is reported without touching the cache.
+const INVALIDATE_FLOOR: Duration = Duration::from_secs(20 * 60);
+
 /// The fields of a Google service-account key file this crate uses.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServiceAccountKey {
@@ -69,6 +78,9 @@ pub struct GoogleAuth {
     scope: &'static str,
     encoding_key: EncodingKey,
     cached: Mutex<Option<CachedToken>>,
+    /// When a 401/403 last forced the cached bearer out; the
+    /// invalidation floor is measured from here.
+    last_forced_invalidate: std::sync::Mutex<Option<Instant>>,
 }
 
 impl GoogleAuth {
@@ -84,6 +96,7 @@ impl GoogleAuth {
             scope,
             encoding_key,
             cached: Mutex::new(None),
+            last_forced_invalidate: std::sync::Mutex::new(None),
         })
     }
 
@@ -140,8 +153,29 @@ impl GoogleAuth {
     /// Discard the cached bearer. Called when Google answers 401/403 —
     /// without this, a revoked or clock-skewed token would be re-served
     /// for up to an hour of total delivery failure; discarding makes
-    /// the retry mint a fresh one.
+    /// the retry mint a fresh one. At most once per INVALIDATE_FLOOR:
+    /// a genuinely bad key must not run one token exchange per failing
+    /// push. Inside the floor the call is a no-op and the caller's
+    /// Retry/Error stands without touching the cache.
     pub async fn invalidate(&self) {
+        {
+            let mut last = self.last_forced_invalidate.lock().unwrap();
+            if !invalidate_permitted(*last, Instant::now()) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
         *self.cached.lock().await = None;
+    }
+}
+
+/// Whether a 401/403 may discard the cached bearer now, given when one
+/// last did: the first is always permitted, then not again inside
+/// INVALIDATE_FLOOR. A free function so the floor is testable without
+/// a network.
+pub fn invalidate_permitted(last_forced: Option<Instant>, now: Instant) -> bool {
+    match last_forced {
+        None => true,
+        Some(last) => now.duration_since(last) >= INVALIDATE_FLOOR,
     }
 }

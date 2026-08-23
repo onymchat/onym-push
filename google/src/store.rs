@@ -194,17 +194,27 @@ impl Store {
     ///
     /// The relay caps are enforced HERE, inside the transaction — a
     /// check outside it would race a concurrent registration into the
-    /// pool. Both the global cap and the per-device cap count distinct
-    /// relay HOSTS, not URLs: subscriptions keep the full normalized
-    /// URL (different paths are genuinely different WebSocket endpoints
-    /// to dial), but fifty paths on one host are one host's worth of
-    /// pool — URL-counting would let a single host amplify itself
-    /// across the whole budget. The global count is taken after this
-    /// device's own rows are deleted, so a rotation {A,B}→{C,D} near
-    /// capacity is measured against the pool it would actually leave
-    /// behind, not charged for relays it is giving up. The HOST of
-    /// `exempt_relay` (the operator's default relay, normalized) never
-    /// counts toward either cap.
+    /// pool. Three caps, each denominated in the unit it actually
+    /// bounds:
+    ///
+    /// - `max_relays_global` counts distinct URLs, because the watcher
+    ///   spawns one task and one WebSocket per URL — a host-denominated
+    ///   global cap would claim to bound the pool while letting one
+    ///   host's fifty paths hold fifty sockets. This is the real bound
+    ///   on outbound WebSockets.
+    /// - `max_relays_per_host` counts distinct URLs per host, across
+    ///   all devices: paths ARE genuinely different endpoints to dial,
+    ///   but no host may amplify itself across the pool budget by
+    ///   minting paths. This is what answers path amplification.
+    /// - `max_relays_per_device` counts distinct HOSTS one device may
+    ///   name (hygiene plus a bound on what one registration can add).
+    ///
+    /// The global and per-host counts are taken after this device's
+    /// own rows are deleted, so a rotation {A,B}→{C,D} near capacity is
+    /// measured against the pool it would actually leave behind, not
+    /// charged for relays it is giving up. `exempt_relay` (the
+    /// operator's default relay URL, normalized) never counts toward
+    /// any cap — the exact URL, not its whole host.
     ///
     /// The single-use session claim — signature AND challenge — also
     /// happens in this transaction: a capacity rollback un-claims both,
@@ -222,15 +232,17 @@ impl Store {
         challenge_purpose: &str,
         challenge_issued_after: i64,
         max_relays_per_device: usize,
+        max_relays_per_host: usize,
         max_relays_global: usize,
         exempt_relay: &str,
     ) -> Result<(), Error> {
-        let exempt_host = crate::ssrf::relay_host(exempt_relay).to_string();
         // This device's own ask, by host, before touching the pool:
         // refusing it early keeps the message specific to the device.
-        let mut device_hosts: BTreeSet<&str> =
-            subs.iter().map(|(_, relay_url)| crate::ssrf::relay_host(relay_url)).collect();
-        device_hosts.remove(exempt_host.as_str());
+        let device_hosts: BTreeSet<&str> = subs
+            .iter()
+            .filter(|(_, relay_url)| relay_url != exempt_relay)
+            .map(|(_, relay_url)| crate::ssrf::relay_host(relay_url))
+            .collect();
         if device_hosts.len() > max_relays_per_device {
             return Err(Error::Capacity(format!(
                 "at most {max_relays_per_device} distinct third-party relay hosts per device"
@@ -256,24 +268,38 @@ impl Store {
             params![device_id, encrypted_token, now],
         )?;
         tx.execute("DELETE FROM subscriptions WHERE device_id = ?1", params![device_id])?;
-        // The pool this upsert would leave behind, by HOST: everyone
+        // The pool this upsert would leave behind, by URL: everyone
         // else's relays (this device's old rows are gone) plus the new
-        // set.
+        // set. URLs, because each distinct URL is one watcher task
+        // holding one WebSocket — this count IS the socket count.
         let mut pool: BTreeSet<String> = {
             let mut stmt = tx.prepare("SELECT DISTINCT relay_url FROM subscriptions")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            rows.map(|row| row.map(|url| crate::ssrf::relay_host(&url).to_string()))
-                .collect::<Result<_, _>>()?
+            rows.collect::<Result<_, _>>()?
         };
         for (_, relay_url) in subs {
-            pool.insert(crate::ssrf::relay_host(relay_url).to_string());
+            pool.insert(relay_url.clone());
         }
-        pool.remove(exempt_host.as_str());
+        pool.remove(exempt_relay);
         if pool.len() > max_relays_global {
             // Dropping the transaction rolls everything back, the
             // signature and challenge claims included.
             return Err(Error::Capacity(format!(
-                "the service watches at most {max_relays_global} third-party relay hosts and is full"
+                "the service watches at most {max_relays_global} third-party relay URLs and is full"
+            )));
+        }
+        // Per-host, over the same post-upsert pool: no host may
+        // accumulate more distinct URLs than the per-host cap, however
+        // many devices contributed them. This is the path-amplification
+        // bound — without it, one host's paths could fill the whole
+        // URL-denominated global budget.
+        let mut per_host: BTreeMap<&str, usize> = BTreeMap::new();
+        for url in &pool {
+            *per_host.entry(crate::ssrf::relay_host(url)).or_default() += 1;
+        }
+        if per_host.values().any(|&count| count > max_relays_per_host) {
+            return Err(Error::Capacity(format!(
+                "at most {max_relays_per_host} distinct relay URLs per host"
             )));
         }
         for (tag, relay_url) in subs {

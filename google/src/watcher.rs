@@ -33,6 +33,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::api::AppState;
@@ -51,6 +52,27 @@ const PING_INTERVAL_SECS: u64 = 30;
 const READ_TIMEOUT_SECS: u64 = 90;
 /// Bound on each dial step (TCP connect, TLS + WebSocket handshake).
 const CONNECT_TIMEOUT_SECS: u64 = 15;
+/// A session must survive this long before its backoff resets: a
+/// relay that completes the handshake and then immediately closes
+/// must keep escalating, or the accept-then-close pattern becomes a
+/// permanent ~1 dial/sec loop.
+const BACKOFF_RESET_AFTER_SECS: u64 = 60;
+
+/// Frame and message limits for every relay socket. tungstenite's
+/// defaults (64 MiB message, 16 MiB frame, unbounded write buffer)
+/// would let a client-registered relay exhaust this service's memory
+/// by streaming huge frames; Nostr events on the watched kinds are a
+/// few KiB, so 256 KiB is generous headroom, and the write side (a
+/// REQ/CLOSE/pong at a time) is bounded tightly.
+fn relay_ws_config() -> WebSocketConfig {
+    WebSocketConfig {
+        max_message_size: Some(256 * 1024),
+        max_frame_size: Some(256 * 1024),
+        write_buffer_size: 128 * 1024,
+        max_write_buffer_size: 512 * 1024,
+        ..Default::default()
+    }
+}
 
 struct RelayHandle {
     filters: watch::Sender<BTreeSet<String>>,
@@ -122,12 +144,21 @@ fn reconcile(
     desired.entry(state.config.default_relay.clone()).or_default();
 
     handles.retain(|url, handle| {
-        if desired.contains_key(url) {
-            true
-        } else {
+        if !desired.contains_key(url) {
             handle.task.abort();
-            false
+            return false;
         }
+        // A finished task under a still-desired URL is a dead relay
+        // wearing a live handle — run_relay never returns while its
+        // filters sender exists, so finished means panicked. Dropping
+        // the handle here makes the spawn loop below (which sees no
+        // entry for the URL) respawn the watcher instead of leaving
+        // the relay silently unwatched forever.
+        if handle.task.is_finished() {
+            tracing::warn!("relay task found dead; respawning");
+            return false;
+        }
+        true
     });
 
     for (url, tags) in desired {
@@ -164,6 +195,9 @@ async fn run_relay(
 ) {
     let seen = Arc::new(Mutex::new(SeenEvents::default()));
     let mut backoff_secs: u64 = 1;
+    // Wakes dropped because the dispatch channel was full; counted
+    // (never named) so the operator can see sustained pressure.
+    let mut dropped_wakes: u64 = 0;
     // Unix time of the moment coverage was last lost (disconnect,
     // failed dial). `since` on the next successful REQ reaches back to
     // it, capped at MAX_LOOKBACK_SECS, so a reconnect covers the gap
@@ -189,7 +223,11 @@ async fn run_relay(
         let ws = if is_default {
             match tokio::time::timeout(
                 Duration::from_secs(CONNECT_TIMEOUT_SECS),
-                tokio_tungstenite::connect_async(&url),
+                tokio_tungstenite::connect_async_with_config(
+                    &url,
+                    Some(relay_ws_config()),
+                    false,
+                ),
             )
             .await
             {
@@ -230,7 +268,11 @@ async fn run_relay(
                 }
             }
         };
-        backoff_secs = 1;
+        // The backoff does NOT reset on a successful handshake: only a
+        // session that survives BACKOFF_RESET_AFTER_SECS earns that
+        // (judged at disconnect, below). Accept-then-immediately-close
+        // keeps escalating like any other failure.
+        let connected_at = Instant::now();
         let (mut sink, mut stream) = ws.split();
 
         let mut tags = filters.borrow().clone();
@@ -257,7 +299,7 @@ async fn run_relay(
                     // of the garbage arriving.
                     match message {
                         Some(Ok(Message::Text(text))) => {
-                            if handle_event(&text, &url, &tags, &dispatch_tx, &seen).await {
+                            if handle_event(&text, &url, &tags, &dispatch_tx, &seen, &mut dropped_wakes) {
                                 last_received = Instant::now();
                             }
                         }
@@ -308,7 +350,20 @@ async fn run_relay(
             }
         }
         coverage_lost_at.get_or_insert_with(unix_now);
-        backoff_secs = sleep_backoff(backoff_secs).await;
+        backoff_secs =
+            sleep_backoff(backoff_after_session(backoff_secs, connected_at.elapsed())).await;
+    }
+}
+
+/// The backoff to continue from once a session ended: reset to 1 only
+/// if the session survived long enough to prove the relay actually
+/// works; a short-lived session keeps the escalation it inherited.
+/// Pure, so the accept-then-close case is testable without a socket.
+fn backoff_after_session(current: u64, session: Duration) -> u64 {
+    if session >= Duration::from_secs(BACKOFF_RESET_AFTER_SECS) {
+        1
+    } else {
+        current
     }
 }
 
@@ -344,7 +399,15 @@ async fn connect_vetted(
         };
         match tokio::time::timeout(
             Duration::from_secs(CONNECT_TIMEOUT_SECS),
-            tokio_tungstenite::client_async_tls(url, tcp),
+            // Same message/frame/write-buffer limits as the default
+            // relay dial: this is the client-supplied path, where the
+            // limits matter most.
+            tokio_tungstenite::client_async_tls_with_config(
+                url,
+                tcp,
+                Some(relay_ws_config()),
+                None,
+            ),
         )
         .await
         {
@@ -390,12 +453,13 @@ where
 
 /// Returns whether the frame parsed as a protocol message — the
 /// caller's liveness credit — independent of whether it dispatched.
-async fn handle_event(
+fn handle_event(
     text: &str,
     relay_url: &str,
     tags: &BTreeSet<String>,
     dispatch_tx: &mpsc::Sender<(String, String)>,
     seen: &Arc<Mutex<SeenEvents>>,
+    dropped_wakes: &mut u64,
 ) -> bool {
     let Ok(message) = serde_json::from_str::<Value>(text) else { return false };
     let Some(parts) = message.as_array() else { return false };
@@ -444,7 +508,18 @@ async fn handle_event(
         return true;
     }
     for tag in matched {
-        let _ = dispatch_tx.send((tag.to_string(), relay_url.to_string())).await;
+        // try_send, never an awaited send: a full dispatch channel
+        // must not park this read loop and starve the ping arm into a
+        // false-dead teardown. A dropped wake is re-covered by the
+        // next event for the tag plus the dispatcher's collapse — the
+        // signal is "look", not a queue of messages.
+        if dispatch_tx.try_send((tag.to_string(), relay_url.to_string())).is_err() {
+            *dropped_wakes += 1;
+            if *dropped_wakes == 1 || dropped_wakes.is_multiple_of(100) {
+                // Fixed line, count only: no tags, no URLs.
+                tracing::warn!(dropped = *dropped_wakes, "dispatch queue full; wake dropped");
+            }
+        }
     }
     true
 }

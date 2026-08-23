@@ -59,12 +59,19 @@ WebSockets to them): `wss` only, FQDN hosts on port 443, and every
 resolved address must be globally routable — re-checked at every
 connect, not just at registration.
 
-Relay capacity is counted by distinct **host**: the global pool cap
-(`PUSH_MAX_RELAYS_GLOBAL`) and the per-device cap
-(`PUSH_MAX_RELAYS_PER_DEVICE`, boot-validated to fit inside the global
-cap) both ignore URL paths, so one host with many paths is one host of
-budget. The default relay's host is exempt from both. See the root
-README for why the per-device cap exists.
+Relay capacity is three nested caps, each in the unit it actually
+bounds. The global pool cap (`PUSH_MAX_RELAYS_GLOBAL`, default 50)
+counts distinct **URLs** — the watcher holds one outbound WebSocket
+per URL, so this cap is the socket bound. The per-host cap
+(`PUSH_MAX_RELAYS_PER_HOST`, default 4) bounds the distinct URLs any
+one host may accumulate across all devices, which is what stops a host
+minting paths to amplify itself across the global budget. The
+per-device cap (`PUSH_MAX_RELAYS_PER_DEVICE`, default 8,
+boot-validated to fit inside the global cap) counts distinct
+**hosts**. One device therefore holds at most 8 hosts × 4 URLs/host =
+32 URLs inside the 50-URL pool. The configured default relay URL is
+exempt from all of them. See the root README for why the per-device
+cap exists.
 
 ## The Play Integrity classifier
 

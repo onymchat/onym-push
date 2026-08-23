@@ -99,7 +99,9 @@ impl FcmClient {
             // 401/403: without this, the bad cached bearer would be
             // re-served for up to an hour of total delivery failure.
             // Discarding it makes the retry mint a fresh one — the
-            // Apple crate's 403 lesson.
+            // Apple crate's 403 lesson. GoogleAuth applies a 20-minute
+            // floor between forced discards, so a genuinely bad key
+            // does not run one token exchange per failing push.
             self.auth.invalidate().await;
         }
         classify_response(status, &body)

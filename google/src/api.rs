@@ -316,6 +316,7 @@ async fn register(
         "register",
         now.unix_timestamp() - state.config.challenge_ttl_secs,
         state.config.max_relays_per_device,
+        state.config.max_relays_per_host,
         state.config.max_relays_global,
         &state.config.default_relay,
     )?;
