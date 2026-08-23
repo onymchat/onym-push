@@ -526,6 +526,13 @@ mod tests {
     const RELAY_A: &str = "wss://nostr.onym.app";
     const RELAY_B: &str = "wss://relay.example.com";
 
+    /// The watcher-side of the dispatch channel: (tag, relay, event id).
+    type WakeTx = tokio::sync::mpsc::Sender<(String, String, String)>;
+    /// What setup_gated hands a test: state, the wake channel, the
+    /// recorded wakes, and the gate holding sends in flight.
+    type GatedSetup =
+        (Arc<crate::api::AppState>, WakeTx, Arc<Mutex<Vec<Wake>>>, Arc<tokio::sync::Semaphore>);
+
     struct Wake {
         token: String,
         collapse_id: String,
@@ -556,21 +563,14 @@ mod tests {
         }
     }
 
-    fn setup(answers: Vec<PushResult>) -> (
-        Arc<crate::api::AppState>,
-        tokio::sync::mpsc::Sender<(String, String)>,
-        Arc<Mutex<Vec<Wake>>>,
-    ) {
+    fn setup(
+        answers: Vec<PushResult>,
+    ) -> (Arc<crate::api::AppState>, WakeTx, Arc<Mutex<Vec<Wake>>>) {
         let (state, tx, wakes, _) = setup_gated(answers, false);
         (state, tx, wakes)
     }
 
-    fn setup_gated(answers: Vec<PushResult>, gated: bool) -> (
-        Arc<crate::api::AppState>,
-        tokio::sync::mpsc::Sender<(String, String)>,
-        Arc<Mutex<Vec<Wake>>>,
-        Arc<tokio::sync::Semaphore>,
-    ) {
+    fn setup_gated(answers: Vec<PushResult>, gated: bool) -> GatedSetup {
         let state = testutil::make_state(testutil::test_config());
         let encrypted =
             crypto::encrypt_for_storage(b"\x0a\x0b", &testutil::STORAGE_KEY).unwrap();
@@ -595,8 +595,20 @@ mod tests {
         (state, tx, wakes, gate)
     }
 
-    async fn send(tx: &tokio::sync::mpsc::Sender<(String, String)>, tag: &str, relay: &str) {
-        tx.send((tag.to_string(), relay.to_string())).await.unwrap();
+    /// Send a wake for a FRESH event: each call mints a unique event
+    /// id, so these exercise collapse/floor/retry behavior without the
+    /// (event, device) guard intervening.
+    async fn send(tx: &WakeTx, tag: &str, relay: &str) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_EVENT: AtomicU64 = AtomicU64::new(0);
+        let event_id = format!("evt-{}", NEXT_EVENT.fetch_add(1, Ordering::Relaxed));
+        send_event(tx, tag, relay, &event_id).await;
+    }
+
+    /// Send a wake for a NAMED event — the seam for exercising the
+    /// cross-relay (event, device) guard with the same id twice.
+    async fn send_event(tx: &WakeTx, tag: &str, relay: &str, event_id: &str) {
+        tx.send((tag.to_string(), relay.to_string(), event_id.to_string())).await.unwrap();
     }
 
     /// A burst of matched events while a push is pending collapses to
@@ -859,6 +871,124 @@ mod tests {
         assert_eq!(collapse_epoch(86_399), 0);
         assert_eq!(collapse_epoch(86_400), 1);
         assert_eq!(collapse_epoch(1_755_000_000), 1_755_000_000 / 86_400);
+    }
+
+    /// The cross-relay guard's headline case: a device subscribed to
+    /// one tag via TWO relays. The event arrives via relay A and wakes
+    /// the device once; when relay B replays the SAME event well past
+    /// the min-interval floor (a reconnect lookback can reach back ten
+    /// minutes), the (event, device) guard suppresses the re-wake. A
+    /// genuinely new event via relay B still wakes — the guard is
+    /// per event, never per-relay suppression.
+    #[tokio::test(start_paused = true)]
+    async fn the_same_event_via_a_second_relay_does_not_wake_twice() {
+        let (state, tx, wakes) = setup(vec![]);
+        let encrypted =
+            crypto::encrypt_for_storage(b"\x0a\x0b", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .seed_registration(
+                "dev1",
+                &encrypted,
+                &[
+                    ("tag-a".to_string(), RELAY_A.to_string()),
+                    ("tag-a".to_string(), RELAY_B.to_string()),
+                ],
+                100,
+            )
+            .unwrap();
+        send_event(&tx, "tag-a", RELAY_A, "evt-mirrored").await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+
+        // Well past the floor (5s) and the push itself, well inside
+        // the 900s guard window: relay B delivers its copy.
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        send_event(&tx, "tag-a", RELAY_B, "evt-mirrored").await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        assert_eq!(
+            wakes.lock().unwrap().len(),
+            1,
+            "the same event via another relay must not wake the device twice"
+        );
+
+        // A NEW event via relay B wakes: the guard keys on the event,
+        // not on the relay.
+        send_event(&tx, "tag-a", RELAY_B, "evt-genuinely-new").await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 2);
+    }
+
+    /// The correctness counter-case that rules out a shared per-event
+    /// LRU: two devices on the same tag, each subscribed via a
+    /// DIFFERENT relay. The event via relay A wakes only relay A's
+    /// device (relay-scoped dispatch); the same event via relay B must
+    /// still wake relay B's device — its (event, device) pair is
+    /// fresh, and relay A's copy owes it nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_b_only_device_is_never_suppressed_by_relay_as_copy() {
+        let (state, tx, wakes) = setup(vec![]);
+        let encrypted =
+            crypto::encrypt_for_storage(b"\x0c\x0d", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .seed_registration(
+                "dev2",
+                &encrypted,
+                &[("tag-a".to_string(), RELAY_B.to_string())],
+                100,
+            )
+            .unwrap();
+        send_event(&tx, "tag-a", RELAY_A, "evt-mirrored").await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        {
+            let recorded = wakes.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].token, "0a0b", "only relay A's device wakes via relay A");
+        }
+        send_event(&tx, "tag-a", RELAY_B, "evt-mirrored").await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        let recorded = wakes.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "relay B's device is owed its wake");
+        assert_eq!(recorded[1].token, "0c0d");
+    }
+
+    /// Past the guard's TTL the record is gone and the replayed event
+    /// wakes again — the residual duplicate beyond the 900s horizon is
+    /// accepted and bounded by the min-interval floor. (Inside the
+    /// horizon the guard makes the duplicate impossible; the watcher's
+    /// lookback cannot replay anything older than 600s anyway.)
+    #[tokio::test(start_paused = true)]
+    async fn the_guard_expires_after_the_ttl() {
+        let (state, tx, wakes) = setup(vec![]);
+        let encrypted =
+            crypto::encrypt_for_storage(b"\x0a\x0b", &testutil::STORAGE_KEY).unwrap();
+        state
+            .store
+            .seed_registration(
+                "dev1",
+                &encrypted,
+                &[
+                    ("tag-a".to_string(), RELAY_A.to_string()),
+                    ("tag-a".to_string(), RELAY_B.to_string()),
+                ],
+                100,
+            )
+            .unwrap();
+        send_event(&tx, "tag-a", RELAY_A, "evt-ancient").await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(wakes.lock().unwrap().len(), 1);
+
+        // Past the 900s retention: the (event, device) record has
+        // expired.
+        tokio::time::sleep(std::time::Duration::from_secs(901)).await;
+        send_event(&tx, "tag-a", RELAY_B, "evt-ancient").await;
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        assert_eq!(
+            wakes.lock().unwrap().len(),
+            2,
+            "past the TTL the guard no longer suppresses; the floor bounds the residual"
+        );
     }
 
     /// An unregister during the jitter delay means silence, not a push

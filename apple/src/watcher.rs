@@ -1115,7 +1115,7 @@ mod tests {
         // answering outside its filter doesn't get to use another
         // relay's tags.
         handle_event(&event("e1", &["zz", "aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
-        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string()));
+        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
         assert!(rx.try_recv().is_err());
 
         // The same event id again (a replay on this connection) is a
@@ -1125,7 +1125,7 @@ mod tests {
 
         // A fresh event dispatches again.
         handle_event(&event("e2", &["aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
-        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string()));
+        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string(), "e2".to_string()));
     }
 
     /// An unmatched event must not consume a dedupe slot: a relay
@@ -1144,7 +1144,7 @@ mod tests {
 
         // The real event with that id still dispatches.
         handle_event(&event("e1", &["aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
-        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string()));
+        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
     }
 
     #[tokio::test]
@@ -1237,7 +1237,7 @@ mod tests {
         // The same tag on a real inbox kind still dispatches — and the
         // wrong-kind events above consumed no dedupe slot.
         handle_event(&event("w1", &["aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
-        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string()));
+        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string(), "w1".to_string()));
     }
 
     /// A full dispatch channel drops the wake (counted) instead of
@@ -1255,7 +1255,7 @@ mod tests {
         // returns immediately, counting a drop.
         handle_event(&event("e2", &["aa"]), RELAY, &watched, 1, &tx, &seen, &mut drops);
         assert_eq!(drops, 1);
-        assert_eq!(rx.try_recv().unwrap(), ("aa".to_string(), RELAY.to_string()));
+        assert_eq!(rx.try_recv().unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
         assert!(rx.try_recv().is_err());
     }
 
