@@ -201,3 +201,112 @@ fn body_names_unregistered(status: u16, body: &str) -> bool {
         && status != 429
         && (body.contains("UNREGISTERED") || body.contains("NOT_FOUND"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_gone(result: PushResult) -> bool {
+        matches!(result, PushResult::Gone)
+    }
+    fn is_retry(result: PushResult) -> bool {
+        matches!(result, PushResult::Retry(..))
+    }
+    fn is_error(result: PushResult) -> bool {
+        matches!(result, PushResult::Error(_))
+    }
+
+    #[test]
+    fn a_200_is_success_and_a_404_is_gone() {
+        assert!(matches!(classify_response(200, "", None), PushResult::Success));
+        assert!(is_gone(classify_response(404, "", None)));
+    }
+
+    /// The documented v1 error shape: `error.details[].errorCode ==
+    /// "UNREGISTERED"` names a dead token whatever the status says.
+    #[test]
+    fn an_unregistered_error_code_is_gone() {
+        let body = r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[
+            {"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError",
+             "errorCode":"UNREGISTERED"}]}}"#;
+        assert!(is_gone(classify_response(400, body, None)));
+    }
+
+    #[test]
+    fn a_not_found_status_is_gone() {
+        let body = r#"{"error":{"code":404,"status":"NOT_FOUND","message":"Requested entity was not found."}}"#;
+        assert!(is_gone(classify_response(400, body, None)));
+    }
+
+    /// A drifted or truncated body still deletes a dead registration
+    /// rather than retrying it forever: the substring fallback.
+    #[test]
+    fn the_substring_fallback_catches_unparseable_bodies() {
+        assert!(is_gone(classify_response(400, "…errorCode: UNREGISTERED (truncated", None)));
+        assert!(is_gone(classify_response(400, "status NOT_FOUND, not json at all", None)));
+        // But an unrelated 400 body is an error, not gone.
+        assert!(is_error(classify_response(400, r#"{"error":{"status":"INVALID_ARGUMENT"}}"#, None)));
+    }
+
+    /// The substring fallback is scoped to client-error statuses: a
+    /// 503 or 429 whose body happens to carry the words — a
+    /// load-balancer error page, a wrapped upstream error — must earn
+    /// a retry, never delete a live registration. Alongside, the two
+    /// verdicts that DO delete: a 404, and FCM's own UNREGISTERED
+    /// errorCode in the documented shape.
+    #[test]
+    fn transient_statuses_never_delete_on_body_text_alone() {
+        assert!(is_retry(classify_response(503, "upstream NOT_FOUND: no healthy backend", None)));
+        assert!(is_retry(classify_response(429, "quota shard UNREGISTERED, slow down", None)));
+        assert!(is_retry(classify_response(500, "NOT_FOUND", None)));
+        // The contrast: a real 404 and a real errorCode still delete.
+        assert!(is_gone(classify_response(404, "", None)));
+        let body = r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[
+            {"errorCode":"UNREGISTERED"}]}}"#;
+        assert!(is_gone(classify_response(400, body, None)));
+    }
+
+    #[test]
+    fn throttling_and_server_errors_earn_a_retry() {
+        for status in [429u16, 500, 502, 503] {
+            assert!(is_retry(classify_response(status, "busy", None)), "{status}");
+        }
+    }
+
+    /// 401/403 mean the cached OAuth bearer is bad: the send path
+    /// discards it (this seam) and the answer is a retry, so the next
+    /// attempt mints a fresh one — the Apple crate's 403 lesson.
+    #[test]
+    fn auth_failures_invalidate_the_bearer_and_retry() {
+        assert!(status_invalidates_bearer(401));
+        assert!(status_invalidates_bearer(403));
+        for status in [200u16, 400, 404, 410, 429, 500, 503] {
+            assert!(!status_invalidates_bearer(status), "{status}");
+        }
+        assert!(is_retry(classify_response(401, "unauthorized", None)));
+        assert!(is_retry(classify_response(403, "forbidden", None)));
+    }
+
+    #[test]
+    fn anything_else_is_a_final_error() {
+        assert!(is_error(classify_response(400, "bad request", None)));
+        assert!(is_error(classify_response(418, "teapot", None)));
+    }
+
+    /// Retry-After is honored only in its delta-seconds form; the
+    /// http-date form and garbage are treated as absent — the normal
+    /// floor-and-jitter schedule is always a safe answer.
+    #[test]
+    fn retry_after_parses_seconds_and_treats_the_rest_as_absent() {
+        use std::time::Duration;
+        assert_eq!(parse_retry_after(Some("30")), Some(Duration::from_secs(30)));
+        assert_eq!(parse_retry_after(Some(" 120 ")), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after(Some("0")), Some(Duration::from_secs(0)));
+        assert_eq!(parse_retry_after(None), None);
+        assert_eq!(parse_retry_after(Some("")), None);
+        assert_eq!(parse_retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
+        assert_eq!(parse_retry_after(Some("-5")), None);
+        assert_eq!(parse_retry_after(Some("soon")), None);
+        assert_eq!(parse_retry_after(Some("1.5")), None);
+    }
+}

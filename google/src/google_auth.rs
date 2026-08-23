@@ -184,3 +184,108 @@ pub fn invalidate_permitted(last_forced: Option<Instant>, now: Instant) -> bool 
         Some(last) => now.duration_since(last) >= INVALIDATE_FLOOR,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A mock token endpoint: counts exchanges, answers a fixed token.
+    async fn spawn_token_endpoint() -> (String, Arc<AtomicUsize>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&count);
+        let app = axum::Router::new().route(
+            "/token",
+            axum::routing::post(move || {
+                let counted = Arc::clone(&counted);
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "access_token": "ya29.test-token",
+                        "expires_in": 3600,
+                        "token_type": "Bearer",
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("{base}/token"), count)
+    }
+
+    #[tokio::test]
+    async fn exchanges_once_and_serves_from_cache() {
+        let (token_uri, exchanges) = spawn_token_endpoint().await;
+        let auth =
+            GoogleAuth::new(crate::testutil::test_sa_key(token_uri), SCOPE_FCM).unwrap();
+
+        assert_eq!(auth.access_token().await.unwrap(), "ya29.test-token");
+        assert_eq!(auth.access_token().await.unwrap(), "ya29.test-token");
+        // The second call must not have gone back to the endpoint: the
+        // token has ~an hour left, far above the refresh margin.
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_nearly_expired_token_is_refreshed() {
+        let (token_uri, exchanges) = spawn_token_endpoint().await;
+        let auth = GoogleAuth::new(
+            crate::testutil::test_sa_key(token_uri),
+            SCOPE_PLAY_INTEGRITY,
+        )
+        .unwrap();
+        let _ = auth.access_token().await.unwrap();
+
+        // Age the cached token to inside the refresh margin.
+        {
+            let mut cached = auth.cached.lock().await;
+            cached.as_mut().unwrap().expires_at = Instant::now() + Duration::from_secs(60);
+        }
+        let _ = auth.access_token().await.unwrap();
+        assert_eq!(exchanges.load(Ordering::SeqCst), 2);
+    }
+
+    /// The 401/403 seam: invalidating forces the next call back to the
+    /// exchange even though the cached token was nowhere near expiry.
+    #[tokio::test]
+    async fn invalidation_discards_the_cached_bearer() {
+        let (token_uri, exchanges) = spawn_token_endpoint().await;
+        let auth =
+            GoogleAuth::new(crate::testutil::test_sa_key(token_uri), SCOPE_FCM).unwrap();
+        let _ = auth.access_token().await.unwrap();
+        auth.invalidate().await;
+        let _ = auth.access_token().await.unwrap();
+        assert_eq!(exchanges.load(Ordering::SeqCst), 2);
+    }
+
+    /// Two auth failures inside the floor discard the bearer once: a
+    /// second invalidate inside the window is a no-op, so a genuinely
+    /// bad key does not run one token exchange per failing push.
+    #[tokio::test]
+    async fn a_second_invalidation_inside_the_floor_is_a_no_op() {
+        let (token_uri, exchanges) = spawn_token_endpoint().await;
+        let auth =
+            GoogleAuth::new(crate::testutil::test_sa_key(token_uri), SCOPE_FCM).unwrap();
+        let _ = auth.access_token().await.unwrap();
+        auth.invalidate().await;
+        auth.invalidate().await;
+        let _ = auth.access_token().await.unwrap();
+        // One initial exchange, one after the (single effective)
+        // invalidation — the second invalidate cleared nothing.
+        assert_eq!(exchanges.load(Ordering::SeqCst), 2);
+
+        // The pure helper pins the window's edges.
+        let first = Instant::now();
+        assert!(invalidate_permitted(None, first));
+        assert!(!invalidate_permitted(Some(first), first + Duration::from_secs(60)));
+        assert!(!invalidate_permitted(
+            Some(first),
+            first + INVALIDATE_FLOOR - Duration::from_secs(1)
+        ));
+        assert!(invalidate_permitted(Some(first), first + INVALIDATE_FLOOR));
+    }
+}

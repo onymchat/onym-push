@@ -585,3 +585,887 @@ async fn validate_integrity(
     classifier::classify(&decoded, &expected)
         .map_err(|failure| Error::SignatureInvalid(failure.describe().into()))
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::google_auth::{GoogleAuth, SCOPE_PLAY_INTEGRITY};
+    use crate::testutil::{self, TestUser};
+
+    async fn call(state: &Arc<AppState>, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = router(Arc::clone(state))
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    const FCM_TOKEN: &[u8] = b"fcm-registration-token";
+    const TAG: &str = "a1b2c3d4e5f60718";
+
+    /// Fetch a challenge through the real endpoint, as the client does.
+    async fn fetch_challenge(state: &Arc<AppState>, purpose: &str) -> String {
+        let (status, answer) =
+            call(state, "/v1/challenge", json!({ "purpose": purpose })).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer["challenge"].as_str().unwrap().to_string()
+    }
+
+    fn register_body_with(
+        state: &AppState,
+        user: &TestUser,
+        subs: &[(&str, &[&str])],
+        timestamp: &str,
+        challenge_b64: &str,
+    ) -> Value {
+        let envelope = testutil::seal_envelope(FCM_TOKEN, &state.envelope_public);
+        let wire_entries: Vec<(String, Vec<String>)> = subs
+            .iter()
+            .map(|(tag, relays)| {
+                (tag.to_string(), relays.iter().map(|r| r.to_string()).collect())
+            })
+            .collect();
+        let digest = crate::payload::subscriptions_digest(&wire_entries);
+        let challenge_bytes = util::base64_decode(challenge_b64).unwrap();
+        let signed = crate::payload::register(
+            &challenge_bytes,
+            &user.key_reference(),
+            timestamp,
+            FCM_TOKEN,
+            &digest,
+        );
+        json!({
+            "userKey": user.key_reference(),
+            "timestamp": timestamp,
+            "signature": user.sign_base64(&signed),
+            "challenge": challenge_b64,
+            "tokenEnvelope": {
+                "ephemeralPublicKey": envelope.ephemeral_public_key,
+                "nonce": envelope.nonce,
+                "ciphertext": envelope.ciphertext,
+                "authenticationTag": envelope.authentication_tag,
+            },
+            "subscriptions": subs.iter().map(|(tag, relays)| json!({
+                "tag": tag,
+                "relays": relays,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    async fn register_body(
+        state: &Arc<AppState>,
+        user: &TestUser,
+        subs: &[(&str, &[&str])],
+    ) -> Value {
+        let challenge = fetch_challenge(state, "register").await;
+        let timestamp = util::format_timestamp(OffsetDateTime::now_utc());
+        register_body_with(state, user, subs, &timestamp, &challenge)
+    }
+
+    async fn unregister_body(state: &Arc<AppState>, user: &TestUser, skew_secs: i64) -> Value {
+        let challenge = fetch_challenge(state, "unregister").await;
+        let envelope = testutil::seal_envelope(FCM_TOKEN, &state.envelope_public);
+        let timestamp =
+            util::format_timestamp(OffsetDateTime::now_utc() + time::Duration::seconds(skew_secs));
+        let challenge_bytes = util::base64_decode(&challenge).unwrap();
+        let signed = crate::payload::unregister(
+            &challenge_bytes,
+            &user.key_reference(),
+            &timestamp,
+            FCM_TOKEN,
+        );
+        json!({
+            "userKey": user.key_reference(),
+            "timestamp": timestamp,
+            "signature": user.sign_base64(&signed),
+            "challenge": challenge,
+            "tokenEnvelope": {
+                "ephemeralPublicKey": envelope.ephemeral_public_key,
+                "nonce": envelope.nonce,
+                "ciphertext": envelope.ciphertext,
+                "authenticationTag": envelope.authentication_tag,
+            },
+        })
+    }
+
+    // ─── Challenge issuance ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_challenge_is_32_random_bytes_with_an_expiry() {
+        let state = testutil::make_state(testutil::test_config());
+        let (status, answer) =
+            call(&state, "/v1/challenge", json!({ "purpose": "register" })).await;
+        assert_eq!(status, StatusCode::OK);
+        let raw = util::base64_decode(answer["challenge"].as_str().unwrap()).unwrap();
+        assert_eq!(raw.len(), 32);
+        assert!(answer["expiresAt"].is_string());
+        // Two challenges are distinct.
+        let (_, second) = call(&state, "/v1/challenge", json!({ "purpose": "register" })).await;
+        assert_ne!(answer["challenge"], second["challenge"]);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_challenge_purpose_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let (status, answer) =
+            call(&state, "/v1/challenge", json!({ "purpose": "enroll" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(answer["error"], "bad_request");
+    }
+
+    /// The fixed-window throttle: a filled window answers 429 with the
+    /// wire's `capacity` code, and the next window opens again.
+    #[tokio::test]
+    async fn challenge_issuance_is_rate_limited() {
+        let state = testutil::make_state(testutil::test_config());
+        // Fill the current window by hand rather than looping 600
+        // requests through the router.
+        let budget = state.config.challenge_rate_limit_per_min;
+        *state.challenge_window.lock().unwrap() = (OffsetDateTime::now_utc(), budget);
+        let (status, answer) =
+            call(&state, "/v1/challenge", json!({ "purpose": "register" })).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{answer}");
+        assert_eq!(answer["error"], "capacity");
+        // A window that has aged out resets.
+        *state.challenge_window.lock().unwrap() =
+            (OffsetDateTime::now_utc() - time::Duration::minutes(2), budget);
+        let (status, _) = call(&state, "/v1/challenge", json!({ "purpose": "register" })).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A panic while the challenge window is held must not turn into
+    /// a 500 for every /v1/challenge after it — that would brick
+    /// register AND unregister, since both sessions start with a
+    /// challenge. Same shape as the store's poisoned-lock test.
+    #[tokio::test]
+    async fn a_poisoned_challenge_window_recovers() {
+        let state = testutil::make_state(testutil::test_config());
+        let result = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = state.challenge_window.lock().unwrap();
+                    panic!("a request panics while holding the challenge window");
+                })
+                .join()
+        });
+        assert!(result.is_err(), "the panic must have happened");
+        // The mutex is now poisoned; issuance still answers 200.
+        let (status, answer) =
+            call(&state, "/v1/challenge", json!({ "purpose": "register" })).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(answer["challenge"].is_string());
+    }
+
+    /// The outstanding-rows ceiling holds even with a fresh window.
+    #[tokio::test]
+    async fn challenge_issuance_stops_at_the_outstanding_ceiling() {
+        let state = testutil::make_state(testutil::test_config());
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        for i in 0..MAX_OUTSTANDING_CHALLENGES {
+            state.store.issue_challenge(&format!("c{i}"), "register", now, i64::MIN).unwrap();
+        }
+        let (status, answer) =
+            call(&state, "/v1/challenge", json!({ "purpose": "register" })).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{answer}");
+        assert_eq!(answer["error"], "capacity");
+    }
+
+    // ─── Register ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_valid_registration_is_stored_and_answered_with_an_expiry() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(answer["expiresAt"].is_string());
+
+        let devices = state.store.devices_for_tag_on_relay(TAG, "wss://nostr.onym.app").unwrap();
+        assert_eq!(devices.len(), 1);
+        // The stored token is encrypted, not the raw bytes.
+        assert_ne!(devices[0].1, FCM_TOKEN);
+        assert_eq!(
+            crate::crypto::decrypt_from_storage(&devices[0].1, &state.storage_key).unwrap(),
+            FCM_TOKEN
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_signature_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let mut body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]).await;
+        // Signed by a different key than the one presented.
+        let other = TestUser::new(2);
+        body["userKey"] = json!(other.key_reference());
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer["error"], "signature_invalid");
+    }
+
+    #[tokio::test]
+    async fn a_stale_timestamp_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let challenge = fetch_challenge(&state, "register").await;
+        let stale = util::format_timestamp(OffsetDateTime::now_utc() - time::Duration::hours(2));
+        let body = register_body_with(
+            &state,
+            &user,
+            &[(TAG, &["wss://nostr.onym.app"])],
+            &stale,
+            &challenge,
+        );
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer["error"], "signature_invalid");
+    }
+
+    #[tokio::test]
+    async fn a_replayed_signature_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]).await;
+        let (first, _) = call(&state, "/v1/register", body.clone()).await;
+        assert_eq!(first, StatusCode::OK);
+        let (replay, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(replay, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer["error"], "signature_invalid");
+    }
+
+    /// A challenge is single-use across sessions: a second register
+    /// with a fresh signature but a spent challenge is 401.
+    #[tokio::test]
+    async fn a_reused_challenge_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let challenge = fetch_challenge(&state, "register").await;
+        let timestamp = util::format_timestamp(OffsetDateTime::now_utc());
+        let body = register_body_with(
+            &state,
+            &user,
+            &[(TAG, &["wss://nostr.onym.app"])],
+            &timestamp,
+            &challenge,
+        );
+        let (first, _) = call(&state, "/v1/register", body).await;
+        assert_eq!(first, StatusCode::OK);
+        // A different second, so the signature bytes differ — only the
+        // challenge is spent.
+        let later =
+            util::format_timestamp(OffsetDateTime::now_utc() + time::Duration::seconds(1));
+        let body = register_body_with(
+            &state,
+            &user,
+            &[(TAG, &["wss://nostr.onym.app"])],
+            &later,
+            &challenge,
+        );
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{answer}");
+        assert_eq!(answer["error"], "signature_invalid");
+    }
+
+    /// A challenge issued for unregister does not authorize register.
+    #[tokio::test]
+    async fn a_wrong_purpose_challenge_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let challenge = fetch_challenge(&state, "unregister").await;
+        let timestamp = util::format_timestamp(OffsetDateTime::now_utc());
+        let body = register_body_with(
+            &state,
+            &user,
+            &[(TAG, &["wss://nostr.onym.app"])],
+            &timestamp,
+            &challenge,
+        );
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{answer}");
+        assert_eq!(answer["error"], "signature_invalid");
+    }
+
+    /// A challenge this service never issued — right shape, wrong
+    /// bytes — is refused even with a valid signature over it.
+    #[tokio::test]
+    async fn an_unissued_challenge_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let fabricated = util::base64_encode(&[0x5a; 32]);
+        let timestamp = util::format_timestamp(OffsetDateTime::now_utc());
+        let body = register_body_with(
+            &state,
+            &user,
+            &[(TAG, &["wss://nostr.onym.app"])],
+            &timestamp,
+            &fabricated,
+        );
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{answer}");
+        assert_eq!(answer["error"], "signature_invalid");
+    }
+
+    /// A challenge that is not 32 bytes was never issued here and is
+    /// refused on shape, before any store lookup.
+    #[tokio::test]
+    async fn a_malformed_challenge_is_a_bad_request() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let short = util::base64_encode(&[0x5a; 8]);
+        let timestamp = util::format_timestamp(OffsetDateTime::now_utc());
+        let body = register_body_with(
+            &state,
+            &user,
+            &[(TAG, &["wss://nostr.onym.app"])],
+            &timestamp,
+            &short,
+        );
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"], "bad_request");
+    }
+
+    #[tokio::test]
+    async fn malformed_tags_and_relays_are_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+
+        let body =
+            register_body(&state, &user, &[("not-a-tag", &["wss://nostr.onym.app"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+
+        let body = register_body(&state, &user, &[(TAG, &["ws://nostr.onym.app"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(answer["error"], "relay_invalid");
+    }
+
+    #[tokio::test]
+    async fn the_per_device_tag_cap_holds() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        // test_config allows 4 tags; present 5.
+        let tags: Vec<String> = (0..5).map(|i| format!("{i:016x}")).collect();
+        let subs: Vec<(&str, &[&str])> =
+            tags.iter().map(|t| (t.as_str(), ["wss://nostr.onym.app"].as_slice())).collect();
+        let body = register_body(&state, &user, &subs).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(answer["error"], "capacity");
+    }
+
+    /// The cap counts what the device would watch: a tag repeated
+    /// across entries is one tag, not several.
+    #[tokio::test]
+    async fn duplicate_tags_count_once_against_the_cap() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        // Five entries, one distinct tag — under the cap of 4.
+        let subs: Vec<(&str, &[&str])> =
+            (0..5).map(|_| (TAG, ["wss://nostr.onym.app"].as_slice())).collect();
+        let body = register_body(&state, &user, &subs).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// The per-tag relay cap counts distinct relays per distinct TAG,
+    /// not per entry: the same tag split across four entries with one
+    /// relay each is four relays for that tag, and a cap of two
+    /// refuses it. (Refused before any crypto or DNS, so the fake
+    /// domains never resolve.)
+    #[tokio::test]
+    async fn the_per_tag_relay_cap_counts_across_split_entries() {
+        let state = testutil::make_state(testutil::test_config());
+        // An empty stub, like the neighbouring ordering tests: the
+        // refusal must not silently start depending on the network if
+        // the cap-before-DNS ordering ever changes.
+        crate::ssrf::stub_resolver::install(&[]);
+        let user = TestUser::new(1);
+        let relays: Vec<String> =
+            (1..=4).map(|i| format!("wss://r{i}.example.com")).collect();
+        let singles: Vec<[&str; 1]> = relays.iter().map(|r| [r.as_str()]).collect();
+        let subs: Vec<(&str, &[&str])> =
+            singles.iter().map(|r| (TAG, r.as_slice())).collect();
+        let body = register_body(&state, &user, &subs).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(answer["error"], "capacity");
+        assert!(
+            crate::ssrf::stub_resolver::lookups().is_empty(),
+            "the refusal must cost no DNS"
+        );
+    }
+
+    /// A transient refusal must not burn the single-use session —
+    /// signature OR challenge: once the cause is gone, resubmitting
+    /// the IDENTICAL body succeeds. Exercised with the global relay
+    /// cap — a NET-GROWTH request is refused while another device
+    /// holds the pool, and accepted after that device unregisters.
+    #[tokio::test]
+    async fn a_capacity_refusal_does_not_burn_the_session() {
+        let mut config = testutil::test_config();
+        config.max_relays_global = 1;
+        let state = testutil::make_state(config);
+        crate::ssrf::stub_resolver::install(&["fourth.example.com"]);
+        // Another device already fills the one-relay pool, so a new
+        // third-party relay would be net growth past the cap.
+        state
+            .store
+            .seed_registration(
+                "other-device",
+                b"enc",
+                &[("00ff00ff00ff00ff".to_string(), "wss://third.example.com".to_string())],
+                100,
+            )
+            .unwrap();
+
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://fourth.example.com"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(answer["error"], "capacity");
+
+        // The other device unregisters; the identical body — same
+        // timestamp, same signature bytes, same challenge — now
+        // succeeds, proving the refusal claimed nothing.
+        state.store.delete_device("other-device").unwrap();
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// With Play Integrity configured, a registration without an
+    /// integrity token is refused — before any call to Google leaves
+    /// the process. The Play client here points at an unreachable
+    /// address: if the refusal ever tried the network, this test would
+    /// hang toward its timeout instead of failing fast.
+    #[tokio::test]
+    async fn a_missing_integrity_token_is_refused_when_play_is_configured() {
+        let mut config = testutil::test_config();
+        config.play_package_name = Some("app.onym.android".into());
+        config.play_cert_sha256_digests = vec!["digest".into()];
+        let auth = GoogleAuth::new(
+            testutil::test_sa_key("http://unreachable.invalid/token".into()),
+            SCOPE_PLAY_INTEGRITY,
+        )
+        .unwrap();
+        let play = crate::play_integrity::PlayIntegrity::with_base_url(
+            auth,
+            "app.onym.android".into(),
+            "http://unreachable.invalid".into(),
+        )
+        .unwrap();
+        let state = testutil::make_state_with_play(config, Some(play));
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{answer}");
+        assert_eq!(answer["error"], "signature_invalid");
+    }
+
+    /// The sanctioned way around the missing-token refusal: the
+    /// explicit operator opt-out.
+    #[tokio::test]
+    async fn the_explicit_opt_out_allows_a_missing_integrity_token() {
+        let mut config = testutil::test_config();
+        config.play_package_name = Some("app.onym.android".into());
+        config.play_cert_sha256_digests = vec!["digest".into()];
+        config.allow_no_integrity = true;
+        let auth = GoogleAuth::new(
+            testutil::test_sa_key("http://unreachable.invalid/token".into()),
+            SCOPE_PLAY_INTEGRITY,
+        )
+        .unwrap();
+        let play = crate::play_integrity::PlayIntegrity::with_base_url(
+            auth,
+            "app.onym.android".into(),
+            "http://unreachable.invalid".into(),
+        )
+        .unwrap();
+        let state = testutil::make_state_with_play(config, Some(play));
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    // ─── Unregister ──────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn unregister_deletes_and_is_idempotent() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]).await;
+        let (status, _) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let body = unregister_body(&state, &user, 0).await;
+        let (status, _) = call(&state, "/v1/unregister", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(state
+            .store
+            .devices_for_tag_on_relay(TAG, "wss://nostr.onym.app")
+            .unwrap()
+            .is_empty());
+
+        // Unregistering again converges rather than erroring — a fresh
+        // challenge and a beat-later timestamp, as any real retry
+        // would carry.
+        let body = unregister_body(&state, &user, 1).await;
+        let (status, _) = call(&state, "/v1/unregister", body).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The unregister session obeys the same single-use rules: a spent
+    /// challenge refuses the delete.
+    #[tokio::test]
+    async fn unregister_refuses_a_spent_challenge() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let body = unregister_body(&state, &user, 0).await;
+        let (status, _) = call(&state, "/v1/unregister", body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        // The identical body replayed: the signature AND challenge are
+        // both spent.
+        let (status, answer) = call(&state, "/v1/unregister", body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{answer}");
+        assert_eq!(answer["error"], "signature_invalid");
+    }
+
+    // ─── Misc ────────────────────────────────────────────────────────
+
+    /// The grandfather clause end to end: other devices fill the pool
+    /// past what this device could newly ask for, yet its replace-all
+    /// refresh of relays it already holds succeeds — the pool does not
+    /// grow, so the cap has nothing to refuse. A shrink succeeds too.
+    #[tokio::test]
+    async fn a_refresh_is_never_starved_by_a_full_pool() {
+        let mut config = testutil::test_config();
+        config.max_relays_global = 1;
+        let state = testutil::make_state(config);
+        crate::ssrf::stub_resolver::install(&["mine.example.com"]);
+
+        // This device registers its relay while there is room.
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://mine.example.com"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+
+        // Another device fills the pool past the cap (seeded directly:
+        // the store models an operator-lowered cap the same way).
+        state
+            .store
+            .seed_registration(
+                "other-device",
+                b"enc",
+                &[("00ff00ff00ff00ff".to_string(), "wss://third.example.com".to_string())],
+                100,
+            )
+            .unwrap();
+
+        // The periodic refresh — the same subscription set, a fresh
+        // challenge and timestamp — succeeds although the pool is over
+        // cap: nothing grows.
+        let challenge = fetch_challenge(&state, "register").await;
+        let later =
+            util::format_timestamp(OffsetDateTime::now_utc() + time::Duration::seconds(5));
+        let refresh = register_body_with(
+            &state,
+            &user,
+            &[(TAG, &["wss://mine.example.com"])],
+            &later,
+            &challenge,
+        );
+        let (status, answer) = call(&state, "/v1/register", refresh).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+
+        // A shrink to the default relay only also succeeds.
+        let shrink = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]).await;
+        let (status, answer) = call(&state, "/v1/register", shrink).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// The per-host URL cap is the device's own: a fourth distinct URL
+    /// on one host (cap 3 in test_config) refuses with 422 capacity —
+    /// before any DNS, which the stub's empty lookup log proves.
+    #[tokio::test]
+    async fn a_devices_own_fourth_url_on_one_host_is_refused_before_dns() {
+        let state = testutil::make_state(testutil::test_config());
+        crate::ssrf::stub_resolver::install(&["relay.example.com"]);
+        let user = TestUser::new(1);
+        let second_tag = "00ff00ff00ff00ff";
+        let body = register_body(
+            &state,
+            &user,
+            &[
+                (TAG, &["wss://relay.example.com/1", "wss://relay.example.com/2"]),
+                (second_tag, &["wss://relay.example.com/3", "wss://relay.example.com/4"]),
+            ],
+        )
+        .await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(answer["error"], "capacity");
+        assert!(answer["message"].as_str().unwrap().contains("per host"), "{answer}");
+        assert!(
+            crate::ssrf::stub_resolver::lookups().is_empty(),
+            "the refusal must cost no DNS"
+        );
+    }
+
+    /// ...and it is NOT a pool-wide count: another device's URLs on a
+    /// host do not block this device from registering that host.
+    #[tokio::test]
+    async fn another_devices_urls_do_not_block_a_host_for_this_device() {
+        let mut config = testutil::test_config();
+        config.max_relays_global = 10;
+        let state = testutil::make_state(config);
+        crate::ssrf::stub_resolver::install(&["relay.example.com"]);
+        // Another device already holds three URLs (its own per-host
+        // maximum) on the host.
+        state
+            .store
+            .seed_registration(
+                "other-device",
+                b"enc",
+                &[
+                    ("00ff00ff00ff00ff".to_string(), "wss://relay.example.com/1".to_string()),
+                    ("00ff00ff00ff00ff".to_string(), "wss://relay.example.com/2".to_string()),
+                    ("00ff00ff00ff00ff".to_string(), "wss://relay.example.com/3".to_string()),
+                ],
+                100,
+            )
+            .unwrap();
+        let user = TestUser::new(1);
+        let body =
+            register_body(&state, &user, &[(TAG, &["wss://relay.example.com/mine"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// Too many hosts refuses with capacity BEFORE any DNS — the
+    /// unresolvable names in the request are never looked up — while
+    /// the same names within the caps fail as relay_invalid, proving
+    /// the ordering: deterministic caps first, network last.
+    #[tokio::test]
+    async fn cap_refusals_cost_no_dns_and_precede_resolution() {
+        let state = testutil::make_state(testutil::test_config());
+        // The stub resolves nothing: any lookup would fail — and the
+        // log shows whether one was even attempted.
+        crate::ssrf::stub_resolver::install(&[]);
+        let user = TestUser::new(1);
+        // Four distinct hosts against test_config's per-device cap of
+        // three, spread across tags to stay inside the per-tag cap.
+        let body = register_body(
+            &state,
+            &user,
+            &[
+                (TAG, &["wss://a.example.com", "wss://b.example.com"]),
+                ("00ff00ff00ff00ff", &["wss://c.example.com", "wss://d.example.com"]),
+            ],
+        )
+        .await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(answer["error"], "capacity");
+        assert!(crate::ssrf::stub_resolver::lookups().is_empty(), "no DNS may have run");
+
+        // Within the caps, the same unresolvable names DO reach DNS
+        // and refuse as relay_invalid.
+        let body = register_body(&state, &user, &[(TAG, &["wss://a.example.com"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"], "relay_invalid");
+        assert_eq!(crate::ssrf::stub_resolver::lookups(), vec!["a.example.com".to_string()]);
+    }
+
+    /// DNS is deduped by HOST, not URL: two paths on one host cost one
+    /// lookup.
+    #[tokio::test]
+    async fn dns_lookups_are_deduped_by_host() {
+        let state = testutil::make_state(testutil::test_config());
+        crate::ssrf::stub_resolver::install(&["relay.example.com"]);
+        let user = TestUser::new(1);
+        let body = register_body(
+            &state,
+            &user,
+            &[(TAG, &["wss://relay.example.com/a", "wss://relay.example.com/b"])],
+        )
+        .await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(
+            crate::ssrf::stub_resolver::lookups(),
+            vec!["relay.example.com".to_string()],
+            "one host, one lookup"
+        );
+    }
+
+    /// The load-bearing SSRF refusal, wired end to end: a relay whose
+    /// name RESOLVES — but to a private address — is refused through
+    /// POST /v1/register. The stub replaces only the lookup; the
+    /// `is_global` filter this test exists to protect runs on the
+    /// stubbed answer, so deleting that filter fails this test.
+    #[tokio::test]
+    async fn a_relay_resolving_to_a_private_address_is_refused() {
+        use std::net::IpAddr;
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        for private in ["169.254.169.254", "10.0.0.5", "::1"] {
+            let addr: IpAddr = private.parse().unwrap();
+            crate::ssrf::stub_resolver::install_with(&[("relay.example.com", vec![addr])]);
+            let body = register_body(&state, &user, &[(TAG, &["wss://relay.example.com"])]).await;
+            let (status, answer) = call(&state, "/v1/register", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{private}: {answer}");
+            assert_eq!(answer["error"], "relay_invalid", "{private}");
+            assert_eq!(
+                crate::ssrf::stub_resolver::lookups(),
+                vec!["relay.example.com".to_string()],
+                "{private}: the refusal must come from the address check, after one lookup"
+            );
+        }
+        // One private address among public ones is still a refusal:
+        // every resolved address must be global.
+        crate::ssrf::stub_resolver::install_with(&[(
+            "relay.example.com",
+            vec![
+                crate::ssrf::stub_resolver::PUBLIC_ADDR,
+                "192.168.1.1".parse().unwrap(),
+            ],
+        )]);
+        let body = register_body(&state, &user, &[(TAG, &["wss://relay.example.com"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"], "relay_invalid");
+        // The same wiring passes a genuinely public answer — proving
+        // the refusals above came from the addresses, not the stub.
+        crate::ssrf::stub_resolver::install_with(&[(
+            "relay.example.com",
+            vec![crate::ssrf::stub_resolver::PUBLIC_ADDR],
+        )]);
+        let body = register_body(&state, &user, &[(TAG, &["wss://relay.example.com"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// A name resolving to NO addresses is refused too — the empty
+    /// answer must not slip past a filter that refuses nothing.
+    #[tokio::test]
+    async fn a_relay_resolving_to_no_addresses_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        crate::ssrf::stub_resolver::install_with(&[("relay.example.com", vec![])]);
+        let body = register_body(&state, &user, &[(TAG, &["wss://relay.example.com"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"], "relay_invalid");
+    }
+
+    /// The fixed-window limiter: the window admits its budget, refuses
+    /// the next request, and a new window admits again. Tested with an
+    /// injected clock — the window arithmetic is what matters.
+    #[test]
+    fn the_register_window_admits_refuses_and_rolls_over() {
+        let mut config = testutil::test_config();
+        config.register_rate_limit_per_min = 2;
+        let state = testutil::make_state(config);
+        let start = OffsetDateTime::now_utc();
+        assert!(claim_register_slot(&state, start).is_ok());
+        assert!(claim_register_slot(&state, start + time::Duration::seconds(10)).is_ok());
+        let refused = claim_register_slot(&state, start + time::Duration::seconds(20));
+        assert!(matches!(refused, Err(Error::RateLimited(_))), "{refused:?}");
+        // The window rolls over one minute after it opened.
+        assert!(claim_register_slot(&state, start + time::Duration::seconds(61)).is_ok());
+    }
+
+    /// Register and unregister share one budget, and the refusal
+    /// surfaces as HTTP 429 with the client-known "capacity" code.
+    /// The challenge endpoint keeps its own separate window.
+    #[tokio::test]
+    async fn the_rate_limit_answers_429_across_both_endpoints() {
+        let mut config = testutil::test_config();
+        config.register_rate_limit_per_min = 1;
+        let state = testutil::make_state(config);
+        let user = TestUser::new(1);
+        let body = register_body(&state, &user, &[(TAG, &["wss://nostr.onym.app"])]).await;
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        // The second request of the window — an unregister — is
+        // refused with 429 and the capacity code. (Its challenge still
+        // issues fine: the challenge window is separate.)
+        let (status, answer) =
+            call(&state, "/v1/unregister", unregister_body(&state, &user, 0).await).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{answer}");
+        assert_eq!(answer["error"], "capacity");
+    }
+
+    #[tokio::test]
+    async fn the_registration_key_is_served() {
+        let state = testutil::make_state(testutil::test_config());
+        let response = router(Arc::clone(&state))
+            .oneshot(Request::get("/v1/registration-key").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value["publicKey"],
+            util::base64_encode(state.envelope_public.as_bytes())
+        );
+    }
+
+    /// The envelope must carry the UTF-8 bytes of the token string —
+    /// FCM addresses devices by the string, so non-UTF-8 bytes could
+    /// never be sent to and are refused up front.
+    #[tokio::test]
+    async fn a_non_utf8_token_is_refused() {
+        let state = testutil::make_state(testutil::test_config());
+        let user = TestUser::new(1);
+        let bad_token: &[u8] = &[0xff, 0xfe, 0x00, 0x41];
+        let challenge = fetch_challenge(&state, "register").await;
+        let challenge_bytes = util::base64_decode(&challenge).unwrap();
+        let envelope = testutil::seal_envelope(bad_token, &state.envelope_public);
+        let timestamp = util::format_timestamp(OffsetDateTime::now_utc());
+        let wire_entries: Vec<(String, Vec<String>)> =
+            vec![(TAG.into(), vec!["wss://nostr.onym.app".into()])];
+        let digest = crate::payload::subscriptions_digest(&wire_entries);
+        let signed = crate::payload::register(
+            &challenge_bytes,
+            &user.key_reference(),
+            &timestamp,
+            bad_token,
+            &digest,
+        );
+        let body = json!({
+            "userKey": user.key_reference(),
+            "timestamp": timestamp,
+            "signature": user.sign_base64(&signed),
+            "challenge": challenge,
+            "tokenEnvelope": {
+                "ephemeralPublicKey": envelope.ephemeral_public_key,
+                "nonce": envelope.nonce,
+                "ciphertext": envelope.ciphertext,
+                "authenticationTag": envelope.authentication_tag,
+            },
+            "subscriptions": [{ "tag": TAG, "relays": ["wss://nostr.onym.app"] }],
+        });
+        let (status, answer) = call(&state, "/v1/register", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"], "bad_request");
+    }
+}

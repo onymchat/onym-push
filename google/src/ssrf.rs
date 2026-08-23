@@ -69,6 +69,76 @@ pub fn relay_host(normalized: &str) -> &str {
     rest.split('/').next().unwrap_or(rest)
 }
 
+/// Test seam for the resolver: tests must not depend on the network,
+/// and the caps/ordering tests need to observe WHICH names were
+/// looked up (and how often) without a real lookup happening. The
+/// stub replaces ONLY the lookup — it returns addresses, and the
+/// caller's `is_global` filter still judges them, so the load-bearing
+/// refusal ("resolves to a private address") stays on the tested path
+/// even under the stub. Hosts not installed fail as unresolvable.
+/// Thread-local because `#[tokio::test]` runs on a current-thread
+/// runtime.
+#[cfg(test)]
+pub(crate) mod stub_resolver {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::net::IpAddr;
+
+    /// Installed answers by host, plus the lookups seen since install.
+    type StubState = (BTreeMap<String, Vec<IpAddr>>, Vec<String>);
+
+    thread_local! {
+        static STUB: RefCell<Option<StubState>> = const { RefCell::new(None) };
+    }
+
+    /// A stand-in globally routable address (example.com's).
+    pub const PUBLIC_ADDR: IpAddr =
+        IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
+
+    /// Install the stub with the set of hosts that should resolve to
+    /// one public address. Clears any recorded lookups.
+    pub fn install(public_hosts: &[&str]) {
+        let entries: Vec<(&str, Vec<IpAddr>)> =
+            public_hosts.iter().map(|h| (*h, vec![PUBLIC_ADDR])).collect();
+        install_with(&entries);
+    }
+
+    /// Install the stub with explicit addresses per host — how a test
+    /// makes a name resolve to a private address and proves the
+    /// `is_global` filter refuses it. Clears any recorded lookups.
+    pub fn install_with(entries: &[(&str, Vec<IpAddr>)]) {
+        STUB.with(|stub| {
+            *stub.borrow_mut() = Some((
+                entries.iter().map(|(h, addrs)| (h.to_string(), addrs.clone())).collect(),
+                Vec::new(),
+            ));
+        });
+    }
+
+    /// The hosts looked up since `install`, in order.
+    pub fn lookups() -> Vec<String> {
+        STUB.with(|stub| {
+            stub.borrow().as_ref().map(|(_, seen)| seen.clone()).unwrap_or_default()
+        })
+    }
+
+    /// The stubbed LOOKUP result alone — no verdict: the caller falls
+    /// through to the same empty-answer and `is_global` checks the
+    /// real resolver's answers face. `None` when no stub is installed
+    /// (the real resolver runs).
+    pub(super) fn resolve(host: &str) -> Option<Result<Vec<IpAddr>, String>> {
+        STUB.with(|stub| {
+            let mut stub = stub.borrow_mut();
+            let (hosts, seen) = stub.as_mut()?;
+            seen.push(host.to_string());
+            Some(match hosts.get(host) {
+                Some(addrs) => Ok(addrs.clone()),
+                None => Err(format!("{host}: does not resolve")),
+            })
+        })
+    }
+}
+
 /// Resolve the URL's host and require every answer to be globally
 /// routable. Returns the resolved addresses so a connect path can dial
 /// exactly what was vetted.
@@ -77,18 +147,7 @@ pub async fn resolves_publicly(normalized: &str) -> Result<Vec<IpAddr>, String> 
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .ok_or_else(|| format!("{normalized:?} is not a normalized relay URL"))?;
-    // A resolver that hangs must not hang the request handler with it:
-    // an unbounded lookup times out as a failure after five seconds.
-    let lookup = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::net::lookup_host((host.as_str(), 443)),
-    )
-    .await
-    .map_err(|_| format!("{host}: did not resolve within 5s"))?;
-    let addrs: Vec<IpAddr> = lookup
-        .map_err(|e| format!("{host}: does not resolve: {e}"))?
-        .map(|sa| sa.ip())
-        .collect();
+    let addrs = lookup_addrs(&host).await?;
     if addrs.is_empty() {
         return Err(format!("{host}: resolves to no addresses"));
     }
@@ -100,6 +159,29 @@ pub async fn resolves_publicly(normalized: &str) -> Result<Vec<IpAddr>, String> 
         }
     }
     Ok(addrs)
+}
+
+/// The lookup alone — stub or real DNS — with no judgement attached:
+/// [`resolves_publicly`] applies the empty-answer and `is_global`
+/// checks to whatever this returns, so tests exercising the stub still
+/// exercise the filter.
+async fn lookup_addrs(host: &str) -> Result<Vec<IpAddr>, String> {
+    #[cfg(test)]
+    if let Some(stubbed) = stub_resolver::resolve(host) {
+        return stubbed;
+    }
+    // A resolver that hangs must not hang the request handler with it:
+    // an unbounded lookup times out as a failure after five seconds.
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((host, 443)),
+    )
+    .await
+    .map_err(|_| format!("{host}: did not resolve within 5s"))?;
+    Ok(lookup
+        .map_err(|e| format!("{host}: does not resolve: {e}"))?
+        .map(|sa| sa.ip())
+        .collect())
 }
 
 /// Globally routable, by exclusion of everything an internal network
@@ -186,6 +268,7 @@ fn is_global(addr: &IpAddr) -> bool {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +281,103 @@ mod tests {
             relay_host(&normalize_relay_url("wss://Relay.Example.com/inbox/").unwrap()),
             "relay.example.com"
         );
+    }
+
+    #[test]
+    fn normalization_accepts_and_canonicalizes_sane_relays() {
+        assert_eq!(
+            normalize_relay_url("wss://Nostr.Onym.app").unwrap(),
+            "wss://nostr.onym.app"
+        );
+        assert_eq!(
+            normalize_relay_url("wss://relay.example.com/"),
+            Ok("wss://relay.example.com".into())
+        );
+        assert_eq!(
+            normalize_relay_url("wss://relay.example.com:443/inbox").unwrap(),
+            "wss://relay.example.com/inbox"
+        );
+    }
+
+    #[test]
+    fn normalization_refuses_everything_the_watcher_must_not_dial() {
+        for bad in [
+            "ws://relay.example.com",          // cleartext
+            "https://relay.example.com",       // not a websocket
+            "wss://127.0.0.1",                 // IP literal
+            "wss://[::1]",                     // IPv6 literal
+            "wss://relay.example.com:8080",    // non-443 port
+            "wss://user:pw@relay.example.com", // userinfo
+            "wss://relay.example.com/x?y=1",   // query
+            "wss://localhost",                 // single label
+            "wss://push",                      // bare container name
+            "wss://relay.example.com.",        // trailing dot
+            "wss://",                          // no host
+            "not a url",
+        ] {
+            assert!(normalize_relay_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn global_address_policy_rejects_internal_ranges() {
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254", // cloud metadata
+            "100.64.0.1",      // CGNAT
+            "198.18.0.1",      // benchmarking
+            "0.0.0.0",
+            "0.0.0.1",       // "this network" 0.0.0.0/8, beyond all-zeros
+            "0.255.255.255",
+            "224.0.0.251",   // v4 multicast (mDNS)
+            "239.255.255.250",
+            "240.0.0.1",     // reserved
+            "255.255.255.255",
+            "192.0.0.8",     // IETF protocol assignments
+            "::1",
+            "fc00::1",   // ULA
+            "fe80::1",   // link-local
+            "fec0::1",   // site-local (deprecated, still answered)
+            "ff02::1",   // v6 multicast
+            "2001:db8::1",
+            "::ffff:10.0.0.1", // v4-mapped private
+        ] {
+            let addr: IpAddr = private.parse().unwrap();
+            assert!(!is_global(&addr), "{private}");
+        }
+        for public in ["1.1.1.1", "142.250.74.110", "2606:4700::1111"] {
+            let addr: IpAddr = public.parse().unwrap();
+            assert!(is_global(&addr), "{public}");
+        }
+    }
+
+    /// Transition-mechanism addresses are judged by the IPv4 they
+    /// embed: a private v4 wrapped in a global-looking v6 prefix must
+    /// not slip past the check.
+    #[test]
+    fn embedded_ipv4_is_decomposed_and_judged() {
+        // NAT64 64:ff9b::/96 — v4 in the last 32 bits.
+        assert!(!is_global(&"64:ff9b::10.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_global(&"64:ff9b::7f00:1".parse::<IpAddr>().unwrap())); // 127.0.0.1
+        assert!(is_global(&"64:ff9b::1.1.1.1".parse::<IpAddr>().unwrap()));
+        // 6to4 2002::/16 — v4 in segments 1-2. 10.0.0.1 = 0a00:0001.
+        assert!(!is_global(&"2002:a00:1::".parse::<IpAddr>().unwrap()));
+        assert!(is_global(&"2002:101:101::".parse::<IpAddr>().unwrap())); // 1.1.1.1
+        // Teredo 2001::/32 — client v4 XORed with ffff:ffff in the
+        // last 32 bits. 10.0.0.1 ^ ffffffff = f5ff:fffe.
+        assert!(!is_global(&"2001:0:1234:5678::f5ff:fffe".parse::<IpAddr>().unwrap()));
+        assert!(is_global(&"2001:0:1234:5678::fefe:fefe".parse::<IpAddr>().unwrap())); // 1.1.1.1
+        // Teredo (2001:0000) is distinguished from the neighbouring
+        // documentation range (2001:0db8), which stays non-global.
+        assert!(!is_global(&"2001:db8::f5ff:fffe".parse::<IpAddr>().unwrap()));
+        // Deprecated IPv4-compatible ::a.b.c.d — judged by the v4 it
+        // embeds; `::` and `::1` are not decomposed.
+        assert!(!is_global(&"::10.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_global(&"::0.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_global(&"::127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(is_global(&"::1.1.1.1".parse::<IpAddr>().unwrap()));
     }
 }

@@ -615,7 +615,12 @@ fn unix_now() -> u64 {
 /// to the moment coverage was lost on a reconnect, never farther back
 /// than MAX_LOOKBACK_SECS.
 fn since_for(coverage_lost_at: Option<u64>) -> u64 {
-    let now = unix_now();
+    since_for_at(coverage_lost_at, unix_now())
+}
+
+/// The arithmetic behind [`since_for`] with the clock injected, so the
+/// test cannot straddle a second boundary between two readings.
+fn since_for_at(coverage_lost_at: Option<u64>, now: u64) -> u64 {
     let mut since = now.saturating_sub(60);
     if let Some(lost_at) = coverage_lost_at {
         since = since.min(lost_at);
@@ -931,5 +936,560 @@ async fn sleep_backoff(
                 Some(current)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use futures_util::Sink;
+
+    use super::*;
+
+    /// Drain every frame currently sitting in the writer's outbox.
+    fn drain(outbox: &mut mpsc::Receiver<Message>) -> Vec<String> {
+        let mut frames = Vec::new();
+        while let Ok(message) = outbox.try_recv() {
+            if let Message::Text(text) = message {
+                frames.push(text);
+            }
+        }
+        frames
+    }
+
+    fn outbox() -> (mpsc::Sender<Message>, mpsc::Receiver<Message>) {
+        mpsc::channel(OUTBOX_CAPACITY)
+    }
+
+    #[tokio::test]
+    async fn the_req_carries_kinds_tags_and_a_since_bound() {
+        let (out, mut rx) = outbox();
+        let tags: BTreeSet<String> = ["aa".to_string(), "bb".to_string()].into();
+        assert_eq!(send_reqs(&out, &tags, since_for(None), 0).unwrap(), 1);
+
+        let frames = drain(&mut rx);
+        let sent: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(sent[0], "REQ");
+        assert_eq!(sent[1], "push-g0-0");
+        let filter = &sent[2];
+        assert_eq!(filter["kinds"], serde_json::json!([34113, 24113]));
+        assert_eq!(filter["#t"], serde_json::json!(["aa", "bb"]));
+        // `since` exists and is recent: the watcher must never turn a
+        // reconnect's backlog replay into a push storm.
+        let since = filter["since"].as_u64().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        assert!(now - since >= 55 && now - since <= 120, "since={since} now={now}");
+    }
+
+    /// More tags than one filter may carry are chunked across several
+    /// REQs with distinct ids, each within the chunk bound, together
+    /// covering the whole set — and a refresh CLOSEs every one.
+    #[tokio::test]
+    async fn a_large_tag_set_is_chunked_across_subscriptions() {
+        let (out, mut rx) = outbox();
+        let tags: BTreeSet<String> = (0..45).map(|i| format!("tag{i:02}")).collect();
+        let opened = send_reqs(&out, &tags, since_for(None), 0).unwrap();
+        assert_eq!(opened, 3);
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 3);
+
+        let mut covered: BTreeSet<String> = BTreeSet::new();
+        for (index, raw) in frames.iter().enumerate() {
+            let sent: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(sent[0], "REQ");
+            assert_eq!(sent[1], format!("push-g0-{index}").as_str());
+            let chunk = sent[2]["#t"].as_array().unwrap();
+            assert!(chunk.len() <= REQ_TAG_CHUNK, "chunk {index} has {}", chunk.len());
+            for tag in chunk {
+                covered.insert(tag.as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(covered, tags, "the chunks together must cover every tag");
+
+        // The refresh path CLOSEs everything the generation opened.
+        let (close_out, mut close_rx) = outbox();
+        close_subscriptions(&close_out, 0, opened).unwrap();
+        let closed: Vec<Value> =
+            drain(&mut close_rx).iter().map(|raw| serde_json::from_str(raw).unwrap()).collect();
+        assert_eq!(closed.len(), 3);
+        for (index, frame) in closed.iter().enumerate() {
+            assert_eq!(frame[0], "CLOSE");
+            assert_eq!(frame[1], format!("push-g0-{index}").as_str());
+        }
+    }
+
+    /// The mode boundary: the largest union ten chunked REQs can carry
+    /// stays chunked; one tag more goes firehose.
+    #[test]
+    fn the_subscription_mode_switches_at_the_chunk_capacity() {
+        assert_eq!(subscription_mode(1), SubscriptionMode::Chunked);
+        assert_eq!(
+            subscription_mode(SUBS_PER_CONNECTION * REQ_TAG_CHUNK),
+            SubscriptionMode::Chunked
+        );
+        assert_eq!(
+            subscription_mode(SUBS_PER_CONNECTION * REQ_TAG_CHUNK + 1),
+            SubscriptionMode::Firehose
+        );
+    }
+
+    /// A tag union too large for the per-connection subscription cap
+    /// becomes exactly ONE kinds-only subscription: no `#t` filter at
+    /// all (the watched set is applied locally in handle_event), and
+    /// so no disclosure of the registered-tag list to the relay.
+    #[tokio::test]
+    async fn a_huge_tag_set_becomes_one_firehose_subscription() {
+        let (out, mut rx) = outbox();
+        let tags: BTreeSet<String> =
+            (0..SUBS_PER_CONNECTION * REQ_TAG_CHUNK + 1).map(|i| format!("tag{i:03}")).collect();
+        let opened = send_reqs(&out, &tags, since_for(None), 2).unwrap();
+        assert_eq!(opened, 1, "a firehose session holds a single subscription");
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 1);
+        let sent: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(sent[0], "REQ");
+        assert_eq!(sent[1], "push-g2-0");
+        let filter = &sent[2];
+        assert_eq!(filter["kinds"], serde_json::json!([34113, 24113]));
+        assert!(filter.get("#t").is_none(), "a firehose REQ must not name the tags");
+        assert!(filter["since"].is_u64());
+    }
+
+    /// The subscription-id check: prefix, GENERATION, and an index
+    /// inside the open count. A stale generation's ids — EOSE arriving
+    /// late for subscriptions a refresh already closed — and invented
+    /// ids are nobody's.
+    #[test]
+    fn only_the_current_generations_ids_are_ours() {
+        assert_eq!(our_subscription("push-g0-0", 0, 1), Some(0));
+        assert_eq!(our_subscription("push-g3-2", 3, 3), Some(2));
+        assert_eq!(our_subscription("push-g0-1", 0, 1), None, "index outside the open count");
+        assert_eq!(our_subscription("push-g0-0", 1, 1), None, "stale generation");
+        assert_eq!(our_subscription("push-g2-0", 1, 1), None, "future generation");
+        assert_eq!(our_subscription("push-g0", 0, 2), None);
+        assert_eq!(our_subscription("push-g-0", 0, 2), None);
+        assert_eq!(our_subscription("push-gx-0", 0, 2), None);
+        assert_eq!(our_subscription("push-0", 0, 2), None, "the pre-generation id shape");
+        assert_eq!(our_subscription("other-0", 0, 2), None);
+    }
+
+    /// A stale generation's EOSE must not clear the NEW generation's
+    /// confirmation expectation: the pending set is re-armed at
+    /// refresh, and only current-generation ids may drain it.
+    #[test]
+    fn a_stale_generation_eose_does_not_confirm_the_new_one() {
+        // Generation 1 just re-issued two REQs; generation 0's late
+        // EOSE arrives.
+        let mut eose_pending: HashSet<usize> = (0..2).collect();
+        if let Some(index) = our_subscription("push-g0-0", 1, 2) {
+            eose_pending.remove(&index);
+        }
+        assert_eq!(eose_pending.len(), 2, "the stale EOSE cleared nothing");
+        // The current generation's confirmations drain it.
+        for id in ["push-g1-0", "push-g1-1"] {
+            if let Some(index) = our_subscription(id, 1, 2) {
+                eose_pending.remove(&index);
+            }
+        }
+        assert!(eose_pending.is_empty());
+    }
+
+    /// A sink whose peer stopped reading: poll_ready parks forever, and
+    /// without the send timeout the writer would wedge there.
+    struct WedgedSink;
+
+    impl Sink<Message> for WedgedSink {
+        type Error = Infallible;
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Pending
+        }
+        fn start_send(self: Pin<&mut Self>, _: Message) -> Result<(), Infallible> {
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Pending
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A wedged socket send trips the send timeout instead of parking
+    /// the caller forever — the seam every writer send goes through.
+    #[tokio::test(start_paused = true)]
+    async fn a_wedged_socket_send_trips_the_send_timeout() {
+        let mut sink = WedgedSink;
+        let started = tokio::time::Instant::now();
+        assert!(send_timed(&mut sink, Message::Ping(Vec::new())).await.is_err());
+        assert!(started.elapsed() >= Duration::from_secs(SEND_TIMEOUT_SECS));
+    }
+
+    /// The writer's failure signal: a wedged send makes the writer
+    /// exit, which closes the outbox — every later enqueue fails, and
+    /// the session (which also watches the writer's handle) breaks to
+    /// the reconnect path.
+    #[tokio::test(start_paused = true)]
+    async fn a_wedged_writer_closes_the_outbox() {
+        let (out, rx) = outbox();
+        let writer = tokio::spawn(run_writer(WedgedSink, rx));
+        assert!(enqueue_out(&out, Message::Ping(Vec::new())).is_ok());
+        // The send wedges; past the send timeout the writer exits.
+        writer.await.unwrap();
+        assert!(
+            enqueue_out(&out, Message::Ping(Vec::new())).is_err(),
+            "the dead writer's outbox must refuse further frames"
+        );
+    }
+
+    /// Arms never await the socket: enqueueing onto a full outbox (a
+    /// writer wedged deeper than its timeout) fails immediately instead
+    /// of parking the caller — the read-timeout arm keeps its turn.
+    #[test]
+    fn enqueueing_onto_a_full_outbox_fails_immediately_instead_of_parking() {
+        let (out, _rx) = mpsc::channel::<Message>(1);
+        assert!(enqueue_out(&out, Message::Ping(Vec::new())).is_ok());
+        assert!(enqueue_out(&out, Message::Ping(Vec::new())).is_err());
+    }
+
+    /// The EOSE-expectation decision: a generation with unconfirmed
+    /// subscriptions past the read timeout means the relay is not
+    /// serving us; a confirmed generation may idle indefinitely.
+    #[test]
+    fn an_unconfirmed_generation_is_overdue_only_past_the_window() {
+        let sent = Instant::now();
+        let window = Duration::from_secs(READ_TIMEOUT_SECS);
+        let pending: HashSet<usize> = [0].into();
+        let empty: HashSet<usize> = HashSet::new();
+        assert!(!eose_overdue(&pending, sent, sent + window - Duration::from_secs(1)));
+        assert!(eose_overdue(&pending, sent, sent + window));
+        // Confirmed: never overdue, however long the idle.
+        assert!(!eose_overdue(&empty, sent, sent + window * 100));
+    }
+
+    /// A reconnect's `since` reaches back to when coverage was lost —
+    /// the backoff must never outrun the replay window — but no
+    /// farther back than the lookback cap.
+    #[test]
+    fn since_covers_the_disconnect_gap_up_to_the_cap() {
+        // One injected clock reading: two live unix_now() calls could
+        // straddle a second boundary and put the arithmetic off by one.
+        let now = unix_now();
+        // Live path: one minute back.
+        assert_eq!(since_for_at(None, now), now - 60);
+        // Short gap: reach back to the disconnect.
+        assert_eq!(since_for_at(Some(now - 300), now), now - 300);
+        // A gap longer than the cap is truncated, not replayed.
+        assert_eq!(since_for_at(Some(now - 100_000), now), now - MAX_LOOKBACK_SECS);
+    }
+
+    fn event(id: &str, tags: &[&str]) -> String {
+        let tag_arrays: Vec<Value> =
+            tags.iter().map(|t| serde_json::json!(["t", t])).collect();
+        serde_json::json!(["EVENT", "push-g0-0", {
+            "id": id,
+            "kind": 34113,
+            "tags": tag_arrays,
+            "content": "irrelevant"
+        }])
+        .to_string()
+    }
+
+    const RELAY: &str = "wss://relay.example.com";
+
+    #[tokio::test]
+    async fn only_watched_tags_dispatch_and_only_once_per_event() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut seen = SeenEvents::default();
+        let mut drops: u64 = 0;
+        let watched: BTreeSet<String> = ["aa".to_string()].into();
+
+        // A tag outside the filter set must not wake anyone — a relay
+        // answering outside its filter doesn't get to use another
+        // relay's tags.
+        handle_event(&event("e1", &["zz", "aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
+        assert!(rx.try_recv().is_err());
+
+        // The same event id again (a replay on this connection) is a
+        // no-op.
+        handle_event(&event("e1", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        assert!(rx.try_recv().is_err());
+
+        // A fresh event dispatches again.
+        handle_event(&event("e2", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string(), "e2".to_string()));
+    }
+
+    /// The local tag filter is what a FIREHOSE session rests on: its
+    /// kinds-only REQ named no tags, so an unwatched tag arriving in
+    /// the stream must dispatch nothing, and a watched one must — the
+    /// same handle_event check chunked mode uses against out-of-filter
+    /// answers.
+    #[tokio::test]
+    async fn a_firehose_stream_dispatches_only_locally_watched_tags() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut seen = SeenEvents::default();
+        let mut drops: u64 = 0;
+        let watched: BTreeSet<String> =
+            (0..SUBS_PER_CONNECTION * REQ_TAG_CHUNK + 1).map(|i| format!("tag{i:03}")).collect();
+        assert_eq!(subscription_mode(watched.len()), SubscriptionMode::Firehose);
+
+        // An inbox-kind event on an unwatched tag: local filtering
+        // drops it (liveness credit only).
+        assert_eq!(
+            handle_event(&event("f1", &["unwatched"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
+            FrameCredit::Event
+        );
+        assert!(rx.try_recv().is_err(), "an unwatched tag must not dispatch in firehose mode");
+
+        // A watched tag dispatches exactly as in chunked mode.
+        handle_event(&event("f2", &["tag007"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            ("tag007".to_string(), RELAY.to_string(), "f2".to_string())
+        );
+    }
+
+    /// An unmatched event must not consume a dedupe slot: a relay
+    /// streaming harvested event ids with foreign tags cannot inoculate
+    /// this watcher against the real events carrying those ids.
+    #[tokio::test]
+    async fn an_unmatched_event_does_not_consume_a_seen_slot() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut seen = SeenEvents::default();
+        let mut drops: u64 = 0;
+        let watched: BTreeSet<String> = ["aa".to_string()].into();
+
+        // Same id, no matching tag: ignored AND unremembered.
+        handle_event(&event("e1", &["zz"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        assert!(rx.try_recv().is_err());
+
+        // The real event with that id still dispatches.
+        handle_event(&event("e1", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn non_event_messages_are_ignored() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut seen = SeenEvents::default();
+        let mut drops: u64 = 0;
+        let watched: BTreeSet<String> = ["aa".to_string()].into();
+        for junk in [
+            r#"["EOSE","push-g0-0"]"#,
+            r#"["NOTICE","hello"]"#,
+            r#"{"not":"an array"}"#,
+            "not json",
+            r#"["EVENT","push-g0-0"]"#,
+            // Wrong subscription id: not this watcher's stream.
+            r#"["EVENT","other",{"id":"e9","tags":[["t","aa"]]}]"#,
+        ] {
+            handle_event(junk, RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Liveness credit goes only to frames that prove the relay is
+    /// serving us. NOTICE spam, off-kind EVENTs, and every other
+    /// well-formed non-answer earn nothing — a relay must not satisfy
+    /// the read timeout forever on garbage; inbox-kind EVENTs on our
+    /// subscriptions and EOSE confirmations earn credit whether or not
+    /// a tag matches (in firehose mode most honest frames won't).
+    #[tokio::test]
+    async fn liveness_credit_is_earned_only_by_meaningful_frames() {
+        let (tx, _rx) = mpsc::channel(16);
+        let mut seen = SeenEvents::default();
+        let mut drops: u64 = 0;
+        let watched: BTreeSet<String> = ["aa".to_string()].into();
+
+        // Earns credit: a matched EVENT, an unmatched-but-parsed EVENT
+        // on our subscription, and EOSE confirming our subscription.
+        assert_eq!(
+            handle_event(&event("e1", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
+            FrameCredit::Event
+        );
+        assert_eq!(
+            handle_event(&event("e2", &["zz"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
+            FrameCredit::Event
+        );
+        assert_eq!(
+            handle_event(r#"["EOSE","push-g0-0"]"#, RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
+            FrameCredit::Eose(0)
+        );
+
+        // Earns nothing: NOTICE, OK, junk, foreign or stale ids,
+        // malformed EVENT frames.
+        for none in [
+            r#"["NOTICE","server is angry"]"#,
+            r#"["OK","e1",true,""]"#,
+            r#"["AUTH","challenge"]"#,
+            "not json",
+            r#"{"not":"an array"}"#,
+            "[]",
+            r#"["EOSE","push-g0-1"]"#,
+            r#"["EOSE","push-g1-0"]"#,
+            r#"["EOSE","push-0"]"#,
+            r#"["EOSE","other"]"#,
+            r#"["EVENT","other",{"id":"e9","kind":34113,"tags":[["t","aa"]]}]"#,
+            r#"["EVENT","push-g1-0",{"id":"e9","kind":34113,"tags":[["t","aa"]]}]"#,
+            r#"["EVENT","push-g0-0"]"#,
+            r#"["EVENT","push-g0-0",{"kind":34113,"tags":[["t","aa"]]}]"#,
+            // Off-kind EVENTs on our subscription: every REQ is
+            // kinds-filtered, so these prove nothing — post-EOSE a
+            // relay must not hold the socket open forever on them.
+            r#"["EVENT","push-g0-0",{"id":"k1","kind":1,"tags":[["t","aa"]]}]"#,
+            r#"["EVENT","push-g0-0",{"id":"k2","tags":[["t","aa"]]}]"#,
+        ] {
+            assert_eq!(
+                handle_event(none, RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
+                FrameCredit::None,
+                "{none}"
+            );
+        }
+    }
+
+    /// The REQ filter asks for the inbox kinds, but the filter is a
+    /// request, not a guarantee: an event of any other kind must not
+    /// dispatch, however well its tags match — and earns no liveness
+    /// credit either, since a kinds-filtered REQ honestly served never
+    /// yields one.
+    #[tokio::test]
+    async fn a_wrong_kind_event_does_not_dispatch() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut seen = SeenEvents::default();
+        let mut drops: u64 = 0;
+        let watched: BTreeSet<String> = ["aa".to_string()].into();
+        for wrong in [
+            r#"["EVENT","push-g0-0",{"id":"w1","kind":1,"tags":[["t","aa"]]}]"#,
+            r#"["EVENT","push-g0-0",{"id":"w2","kind":30023,"tags":[["t","aa"]]}]"#,
+            r#"["EVENT","push-g0-0",{"id":"w3","tags":[["t","aa"]]}]"#, // no kind at all
+        ] {
+            assert_eq!(
+                handle_event(wrong, RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops),
+                FrameCredit::None,
+                "{wrong}"
+            );
+        }
+        assert!(rx.try_recv().is_err());
+        // The same tag on a real inbox kind still dispatches — and the
+        // wrong-kind events above consumed no dedupe slot.
+        handle_event(&event("w1", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        assert_eq!(rx.recv().await.unwrap(), ("aa".to_string(), RELAY.to_string(), "w1".to_string()));
+    }
+
+    /// A full dispatch channel drops the wake (counted) instead of
+    /// parking the read loop — and the dropped event is NOT marked
+    /// seen, so a relay replay can retry it.
+    #[test]
+    fn a_full_dispatch_channel_drops_and_counts_instead_of_blocking() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut seen = SeenEvents::default();
+        let mut drops: u64 = 0;
+        let watched: BTreeSet<String> = ["aa".to_string()].into();
+        handle_event(&event("e1", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        assert_eq!(drops, 0);
+        // The channel (capacity 1) is now full: the next matched event
+        // returns immediately, counting a drop — and stays
+        // unremembered, so the relay's replay is its retry.
+        handle_event(&event("e2", &["aa"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        assert_eq!(drops, 1);
+        assert!(seen.contains("e1"));
+        assert!(!seen.contains("e2"), "a dropped wake must not be permanently deduped");
+        assert_eq!(rx.try_recv().unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The drop-and-replay composition, on a multi-tag event: one tag's
+    /// wake fits the channel, the second is dropped — the event stays
+    /// out of the seen-LRU, the replay dispatches BOTH tags (the one
+    /// that already sent is suppressed downstream by the dispatcher's
+    /// (event, device, tag) guard), and only then is the event
+    /// remembered.
+    #[test]
+    fn a_partially_dropped_event_is_retried_whole_by_a_replay() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut seen = SeenEvents::default();
+        let mut drops: u64 = 0;
+        let watched: BTreeSet<String> = ["aa".to_string(), "bb".to_string()].into();
+
+        // Both tags match; capacity 1 takes "aa" and drops "bb".
+        handle_event(&event("e1", &["aa", "bb"]), RELAY, &watched, 0, 1, &tx, &mut seen, &mut drops);
+        assert_eq!(drops, 1);
+        assert_eq!(rx.try_recv().unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
+        assert!(!seen.contains("e1"), "a partially dropped event stays retryable");
+
+        // The relay replays the event with room in the channel: both
+        // tags dispatch (aa's duplicate is the dispatcher guard's
+        // problem, and its key is tag-scoped exactly so bb still
+        // wakes), and the event is now remembered.
+        let (tx_roomy, mut rx_roomy) = mpsc::channel(4);
+        handle_event(&event("e1", &["aa", "bb"]), RELAY, &watched, 0, 1, &tx_roomy, &mut seen, &mut drops);
+        assert_eq!(drops, 1, "no further drops");
+        assert_eq!(rx_roomy.try_recv().unwrap(), ("aa".to_string(), RELAY.to_string(), "e1".to_string()));
+        assert_eq!(rx_roomy.try_recv().unwrap(), ("bb".to_string(), RELAY.to_string(), "e1".to_string()));
+        assert!(seen.contains("e1"));
+        // And a further replay is now a no-op.
+        handle_event(&event("e1", &["aa", "bb"]), RELAY, &watched, 0, 1, &tx_roomy, &mut seen, &mut drops);
+        assert!(rx_roomy.try_recv().is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The backoff resets only after a session that survived: a relay
+    /// accepting the handshake and immediately closing keeps
+    /// escalating instead of earning a ~1 dial/sec loop.
+    #[test]
+    fn backoff_resets_only_after_a_surviving_session() {
+        assert_eq!(backoff_after_session(64, Duration::from_secs(0)), 64);
+        assert_eq!(
+            backoff_after_session(64, Duration::from_secs(BACKOFF_RESET_AFTER_SECS - 1)),
+            64
+        );
+        assert_eq!(
+            backoff_after_session(64, Duration::from_secs(BACKOFF_RESET_AFTER_SECS)),
+            1
+        );
+        assert_eq!(backoff_after_session(1, Duration::from_secs(3600)), 1);
+    }
+
+    /// A relay task that died (panicked) must not keep wearing a
+    /// live-looking handle: reconcile reaps the finished handle and
+    /// respawns a watcher for the still-desired relay. The pool owner
+    /// runs this reconcile on the health tick as well as on
+    /// registration changes, so the reap needs no registration to ever
+    /// change.
+    #[tokio::test]
+    async fn reconcile_respawns_a_finished_relay_task() {
+        let state = crate::testutil::make_state(crate::testutil::test_config());
+        let (tx, _rx) = mpsc::channel(16);
+        let mut handles: HashMap<String, RelayHandle> = HashMap::new();
+        let url = state.config.default_relay.clone();
+        let (filters, _stale_rx) = watch::channel(BTreeSet::new());
+        let dead = tokio::spawn(async {});
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(dead.is_finished());
+        handles.insert(url.clone(), RelayHandle { filters, task: dead });
+
+        reconcile(&state, &tx, &mut handles);
+        let handle = handles.get(&url).expect("the default relay stays desired");
+        // The dead handle was dropped and a fresh task spawned in its
+        // place (it parks on the empty filter set, holding no socket).
+        assert!(!handle.task.is_finished(), "a fresh task must replace the dead one");
+    }
+
+    #[test]
+    fn the_event_id_lru_is_bounded() {
+        let mut seen = SeenEvents::default();
+        for i in 0..5100 {
+            assert!(seen.insert(&format!("e{i}")));
+        }
+        // Sized against the 600s reconnect lookback, so a replayed gap
+        // cannot evict its own ids mid-replay.
+        assert_eq!(seen.set.len(), 5000);
+        // The oldest ids fell out and are treated as fresh again —
+        // bounded memory beats perfect dedup for a wake signal.
+        assert!(seen.insert("e0"));
     }
 }
