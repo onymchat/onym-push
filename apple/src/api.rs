@@ -1,0 +1,431 @@
+//! HTTP surface: health, the envelope public key, and the two
+//! registration endpoints.
+//!
+//! Everything here is authenticated the way the moderation backend
+//! authenticates sessions: a signed, timestamped, single-use payload
+//! (see `payload.rs`), plus a fresh DeviceCheck token when configured.
+//! Nothing here logs an IP, a token, or a tag above debug level.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::OffsetDateTime;
+
+use crate::config::Config;
+use crate::crypto::{self, TokenEnvelope};
+use crate::devicecheck::DeviceCheck;
+use crate::error::Error;
+use crate::store::Store;
+use crate::{payload, ssrf, util};
+
+pub struct AppState {
+    pub config: Config,
+    pub store: Store,
+    pub device_check: Option<DeviceCheck>,
+    pub envelope_secret: x25519_dalek::StaticSecret,
+    pub envelope_public: x25519_dalek::PublicKey,
+    pub storage_key: [u8; 32],
+    /// Pinged after any registration change; the relay pool reloads
+    /// its filter sets when it fires.
+    pub registrations_changed: tokio::sync::Notify,
+    /// Fixed-window counter for the register/unregister endpoints:
+    /// (window start, requests admitted so far). Process-wide and
+    /// deliberately NOT per-IP — this service never reads or keeps a
+    /// client address; per-source limiting belongs at the operator's
+    /// edge. See `claim_register_slot`.
+    pub register_window: std::sync::Mutex<(OffsetDateTime, u32)>,
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/registration-key", get(registration_key))
+        .route("/v1/register", post(register))
+        .route("/v1/unregister", post(unregister))
+        .with_state(state)
+}
+
+async fn healthz() -> Json<serde_json::Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+/// The static X25519 key clients encrypt their APNs token to. Public
+/// by design; fetched before each register call so key rotation needs
+/// no client release.
+async fn registration_key(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(json!({ "publicKey": util::base64_encode(state.envelope_public.as_bytes()) }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubscriptionEntry {
+    tag: String,
+    relays: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterRequest {
+    user_key: String,
+    timestamp: String,
+    signature: String,
+    device_token: Option<String>,
+    token_envelope: TokenEnvelope,
+    subscriptions: Vec<SubscriptionEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterResponse {
+    expires_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnregisterRequest {
+    user_key: String,
+    timestamp: String,
+    signature: String,
+    device_token: Option<String>,
+    token_envelope: TokenEnvelope,
+}
+
+/// One admission from the fixed per-minute window shared by register
+/// and unregister. Before the session signature is even looked at,
+/// each of these requests can cost an outbound DeviceCheck call and
+/// DNS lookups — without a budget the endpoint is an unauthenticated
+/// outbound amplifier. Split from the handlers so the window
+/// arithmetic is testable with an injected `now`.
+fn claim_register_slot(state: &AppState, now: OffsetDateTime) -> Result<(), Error> {
+    let mut window = state.register_window.lock().unwrap_or_else(|p| p.into_inner());
+    if now - window.0 >= time::Duration::minutes(1) {
+        *window = (now, 0);
+    }
+    if window.1 >= state.config.register_rate_limit_per_min {
+        return Err(Error::RateLimited(
+            "registration is throttled; retry shortly".into(),
+        ));
+    }
+    window.1 += 1;
+    Ok(())
+}
+
+async fn register(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<RegisterRequest>,
+) -> Result<Json<RegisterResponse>, Error> {
+    claim_register_slot(&state, OffsetDateTime::now_utc())?;
+    // Cheap syntactic validation first, before any crypto or network.
+    // Two views of the subscription list: the wire shape feeds the
+    // signature digest (the client signed exactly what it sent — no
+    // sorting, no dedup, no normalization), the normalized set is what
+    // gets stored and watched.
+    let mut wire_entries: Vec<(String, Vec<String>)> = Vec::new();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut distinct_tags = std::collections::BTreeSet::new();
+    for (index, entry) in request.subscriptions.iter().enumerate() {
+        validate_tag(&entry.tag)?;
+        distinct_tags.insert(entry.tag.as_str());
+        if entry.relays.is_empty() {
+            // The index, not the tag: the index is what the client
+            // needs to find the broken entry, and error bodies should
+            // not echo valid inbox tags back where a proxy or client
+            // log might keep them.
+            return Err(Error::BadRequest(format!(
+                "subscription entry {index} names no relays"
+            )));
+        }
+        wire_entries.push((entry.tag.clone(), entry.relays.clone()));
+        for relay in &entry.relays {
+            let normalized = ssrf::normalize_relay_url(relay).map_err(Error::RelayInvalid)?;
+            pairs.push((entry.tag.clone(), normalized));
+        }
+    }
+    // The cap counts what the device would actually watch: distinct
+    // tags, not raw entries, so a duplicated tag counts once.
+    if distinct_tags.len() > state.config.max_tags_per_device {
+        return Err(Error::Capacity(format!(
+            "at most {} tags per device",
+            state.config.max_tags_per_device
+        )));
+    }
+    pairs.sort();
+    pairs.dedup();
+    // The per-tag relay cap counts what would actually be watched:
+    // distinct relays per distinct tag over the whole request, after
+    // normalization and dedup. Counting per entry instead would let the
+    // same tag split across entries multiply its relay budget.
+    {
+        let mut relays_per_tag: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for (tag, _) in &pairs {
+            let count = relays_per_tag.entry(tag.as_str()).or_insert(0);
+            *count += 1;
+            if *count > state.config.max_relays_per_tag {
+                return Err(Error::Capacity(format!(
+                    "at most {} relays per tag",
+                    state.config.max_relays_per_tag
+                )));
+            }
+        }
+    }
+    // The remaining per-device caps are just as deterministic from the
+    // request alone, so they too run before any crypto or network —
+    // an anonymous caller's refusal must cost no outbound call. The
+    // authoritative GLOBAL pool check stays inside the store
+    // transaction, which is the only place it cannot race.
+    let device_urls: BTreeSet<&str> = pairs
+        .iter()
+        .map(|(_, relay_url)| relay_url.as_str())
+        .filter(|relay_url| *relay_url != state.config.default_relay)
+        .collect();
+    // Distinct third-party hosts this device would hold. Bounds what
+    // one registration can add to the shared pool — and bounds the
+    // DNS lookups below to at most this many names.
+    let device_hosts: BTreeSet<&str> =
+        device_urls.iter().map(|relay_url| ssrf::relay_host(relay_url)).collect();
+    if device_hosts.len() > state.config.max_relays_per_device {
+        return Err(Error::Capacity(format!(
+            "at most {} distinct third-party relay hosts per device",
+            state.config.max_relays_per_device
+        )));
+    }
+    // Distinct URLs per host, counted over THIS DEVICE's set only.
+    // Paths are genuinely different endpoints, but a device must not
+    // mint paths to multiply its own footprint. Deliberately not a
+    // pool-wide count: that would let a handful of fabricated
+    // registrations block every other device from a popular host.
+    // Cross-device amplification stays bounded by the global URL cap.
+    {
+        let mut urls_per_host: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for relay_url in &device_urls {
+            let count = urls_per_host.entry(ssrf::relay_host(relay_url)).or_insert(0);
+            *count += 1;
+            if *count > state.config.max_relays_per_host {
+                return Err(Error::Capacity(format!(
+                    "at most {} distinct relay URLs per host",
+                    state.config.max_relays_per_host
+                )));
+            }
+        }
+    }
+
+    let apns_token = open_envelope(&state, &request.token_envelope)?;
+    let device_token = decode_optional_token(request.device_token.as_deref())?;
+    let digest = payload::subscriptions_digest(&wire_entries);
+    let signed = payload::register(
+        device_token.as_deref(),
+        &request.user_key,
+        &request.timestamp,
+        &apns_token,
+        &digest,
+    );
+    // Freshness before the signature check — it is cheaper — and
+    // freshness ONLY: the signature is CLAIMED last, inside the store
+    // write's transaction, so a transient refusal (capacity, a relay
+    // that briefly fails to resolve, a DeviceCheck hiccup) does not
+    // burn it and the client's retry of the identical body can
+    // succeed.
+    check_session_freshness(&state, &request.timestamp)?;
+    verify_user_signature(&request.user_key, &signed, &request.signature)?;
+    // Everything deterministic has passed; only now may the request
+    // cost outbound calls — one DeviceCheck round trip, then DNS.
+    validate_device(&state, device_token.as_deref()).await?;
+
+    // Only relays that pass the public-resolution check are accepted.
+    // The watcher re-checks at every connect; this refusal at
+    // registration is what gives the client an actionable error. The
+    // default relay is the operator's own and skips the lookup.
+    // Resolution is a property of the HOST, so the lookups are deduped
+    // by host — the per-device host cap above bounds them to at most
+    // `max_relays_per_device` names. They run concurrently — serially,
+    // a request full of slow names could hold the handler for minutes.
+    let lookups = device_hosts
+        .iter()
+        .map(|host| format!("wss://{host}"))
+        .collect::<Vec<_>>();
+    let lookups = lookups.iter().map(|url| ssrf::resolves_publicly(url));
+    futures_util::future::try_join_all(lookups).await.map_err(Error::RelayInvalid)?;
+
+    let device_id = util::sha256_hex(&apns_token);
+    let encrypted_token = crypto::encrypt_for_storage(&apns_token, &state.storage_key)
+        .map_err(Error::Internal)?;
+    // Everything fallible has passed. The store claims the signature
+    // single-use, enforces the global relay cap (with its grandfather
+    // clause), and writes the registration in ONE transaction: a
+    // concurrent registration cannot slip the pool past the cap
+    // between a check here and the write, and a capacity rollback
+    // un-claims the signature so the identical retry stays valid.
+    let now = OffsetDateTime::now_utc();
+    state.store.upsert_registration(
+        &device_id,
+        &encrypted_token,
+        &pairs,
+        now.unix_timestamp(),
+        &request.signature,
+        now.unix_timestamp() - state.config.session_max_skew_secs * 2,
+        state.config.max_relays_global,
+        &state.config.default_relay,
+    )?;
+    state.registrations_changed.notify_waiters();
+    tracing::debug!(tags = pairs.len(), "registration upserted");
+
+    let expires = now + time::Duration::days(state.config.stale_days);
+    Ok(Json(RegisterResponse { expires_at: util::format_timestamp(expires) }))
+}
+
+async fn unregister(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<UnregisterRequest>,
+) -> Result<Json<serde_json::Value>, Error> {
+    // Shares the register window: the point is one budget on the
+    // whole unauthenticated registration surface.
+    claim_register_slot(&state, OffsetDateTime::now_utc())?;
+    let apns_token = open_envelope(&state, &request.token_envelope)?;
+    let device_token = decode_optional_token(request.device_token.as_deref())?;
+    let signed = payload::unregister(
+        device_token.as_deref(),
+        &request.user_key,
+        &request.timestamp,
+        &apns_token,
+    );
+    check_session_freshness(&state, &request.timestamp)?;
+    verify_user_signature(&request.user_key, &signed, &request.signature)?;
+    // No DeviceCheck on unregister: proving control of the token (the
+    // envelope decrypted, and the signature covers its content) is
+    // enough authority to delete, and deletion is the harmless
+    // direction.
+
+    let device_id = util::sha256_hex(&apns_token);
+    // Claim last, immediately before the delete it authorizes.
+    claim_session(&state, &request.signature)?;
+    if state.store.delete_device(&device_id)? {
+        state.registrations_changed.notify_waiters();
+    }
+    // Idempotent by design: unregistering an unknown device is a
+    // success, so a client retrying after a lost response converges.
+    Ok(Json(json!({ "status": "ok" })))
+}
+
+fn open_envelope(state: &AppState, envelope: &TokenEnvelope) -> Result<Vec<u8>, Error> {
+    let token = crypto::open_token_envelope(envelope, &state.envelope_secret)
+        .map_err(Error::BadRequest)?;
+    // APNs tokens are 32 bytes today; Apple documents the length as
+    // variable, so bound rather than pin it.
+    if token.is_empty() || token.len() > 128 {
+        return Err(Error::BadRequest(format!(
+            "push token is {} bytes, expected 1..=128",
+            token.len()
+        )));
+    }
+    Ok(token)
+}
+
+/// A registered tag is the first 8 bytes of a SHA-256, lowercase hex —
+/// 16 characters. Anything else is not an inbox tag.
+fn validate_tag(tag: &str) -> Result<(), Error> {
+    if tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        Ok(())
+    } else {
+        Err(Error::BadRequest(format!("{tag:?} is not an inbox tag")))
+    }
+}
+
+fn decode_optional_token(raw: Option<&str>) -> Result<Option<Vec<u8>>, Error> {
+    match raw {
+        None => Ok(None),
+        Some(value) => util::base64_decode(value)
+            .map(Some)
+            .ok_or_else(|| Error::BadRequest("deviceToken is not base64".into())),
+    }
+}
+
+/// Verify an Ed25519 signature made by the user's identity key, named
+/// by its `onym:key:<hex>` reference. The key authenticates this call
+/// and is then dropped — nothing derived from it is stored.
+fn verify_user_signature(user_key: &str, message: &[u8], signature: &str) -> Result<(), Error> {
+    let key_bytes = util::key_bytes_from_reference(user_key)
+        .ok_or_else(|| Error::BadRequest(format!("{user_key:?} is not an onym:key: reference")))?;
+    let key_bytes: [u8; 32] = key_bytes
+        .try_into()
+        .map_err(|_| Error::BadRequest("user key is not 32 bytes".into()))?;
+    let key = VerifyingKey::from_bytes(&key_bytes)
+        .map_err(|e| Error::BadRequest(format!("user key is not a valid Ed25519 key: {e}")))?;
+    let raw = util::base64_decode(signature)
+        .ok_or_else(|| Error::BadRequest("signature is not base64".into()))?;
+    let signature = Signature::from_slice(&raw)
+        .map_err(|e| Error::BadRequest(format!("signature is malformed: {e}")))?;
+    key.verify_strict(message, &signature)
+        .map_err(|_| Error::SignatureInvalid("identity signature did not verify".into()))
+}
+
+/// A signed session is fresh and single-use. The signature covers a
+/// timestamp, so without a freshness check a captured body is
+/// replayable forever; taking the signature single-use (see
+/// [`claim_session`]) closes the window entirely. Freshness is checked
+/// early because it is cheap; the claim happens last so that a refusal
+/// between the two does not burn the signature.
+fn check_session_freshness(state: &AppState, timestamp: &str) -> Result<(), Error> {
+    let stamped = util::parse_timestamp(timestamp)
+        .map_err(|e| Error::BadRequest(format!("timestamp: {e}")))?;
+    let now = OffsetDateTime::now_utc();
+    let skew = (now - stamped).whole_seconds().abs();
+    if skew > state.config.session_max_skew_secs {
+        return Err(Error::SignatureInvalid(format!(
+            "session timestamp is {skew}s from now (limit {}s)",
+            state.config.session_max_skew_secs
+        )));
+    }
+    Ok(())
+}
+
+/// Take the signature single-use (the unregister path — register
+/// claims inside its store transaction). Called immediately before the
+/// delete the session authorizes, after every other refusal has had
+/// its chance — a request refused for a transient reason must remain
+/// resubmittable as-is.
+fn claim_session(state: &AppState, signature: &str) -> Result<(), Error> {
+    let now = OffsetDateTime::now_utc();
+    let retain_before = now.unix_timestamp() - state.config.session_max_skew_secs * 2;
+    let fresh =
+        state.store.claim_signature(signature, now.unix_timestamp(), retain_before)?;
+    if !fresh {
+        return Err(Error::SignatureInvalid("session signature already used".into()));
+    }
+    Ok(())
+}
+
+/// Require a fresh DeviceCheck token when the credentials are
+/// configured. A missing token is refused — before any network call —
+/// unless the operator opted out (`PUSH_ALLOW_NO_DEVICECHECK`) or the
+/// environment is development, where simulators cannot mint one. A
+/// present token Apple rejects is always refused.
+async fn validate_device(state: &AppState, device_token: Option<&[u8]>) -> Result<(), Error> {
+    let Some(device_check) = &state.device_check else {
+        return Ok(());
+    };
+    let Some(token) = device_token else {
+        if state.config.allow_no_devicecheck
+            || state.config.devicecheck_environment
+                == crate::devicecheck::Environment::Development
+        {
+            return Ok(());
+        }
+        return Err(Error::SignatureInvalid(
+            "deviceToken is required: this service verifies device attestation".into(),
+        ));
+    };
+    let encoded = util::base64_encode(token);
+    if device_check.validate(&encoded).await? {
+        Ok(())
+    } else {
+        Err(Error::SignatureInvalid("Apple rejected the device token".into()))
+    }
+}
