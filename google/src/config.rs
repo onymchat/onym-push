@@ -66,16 +66,28 @@ pub struct Config {
     /// in a single request. Must not exceed `max_relays_global`;
     /// validated at boot.
     pub max_relays_per_device: usize,
-    /// Distinct URLs any single HOST may accumulate across all
-    /// devices. Paths are genuinely different WebSocket endpoints (so
-    /// they each cost a socket against the global URL cap), but
-    /// without this cap one host could mint paths and amplify itself
-    /// across the whole global budget. The arithmetic: one device may
+    /// Distinct URLs ONE DEVICE may register per host. Paths are
+    /// genuinely different WebSocket endpoints (so they each cost a
+    /// socket against the global URL cap), but a device must not mint
+    /// paths to multiply its own footprint. Deliberately per-device,
+    /// not pool-wide: a pool-wide per-host count would let four
+    /// fabricated registrations block every honest device from a
+    /// popular host forever. Cross-device path amplification of the
+    /// socket pool stays bounded by `max_relays_global` — the budget
+    /// that actually counts sockets. The arithmetic: one device may
     /// name ≤ `max_relays_per_device` hosts × ≤ this many URLs each
     /// (8 × 4 = 32 URLs by default), inside a global pool of
     /// `max_relays_global` (50) URLs.
     pub max_relays_per_host: usize,
     pub max_relays_global: usize,
+
+    /// Process-wide fixed-window budget for /v1/register and
+    /// /v1/unregister calls per minute. Global, not per-IP — this
+    /// service never reads or keeps a client address, so the limiter
+    /// cannot be finer without giving that up; per-source limiting
+    /// belongs at the operator's edge. What it bounds: the outbound
+    /// calls an anonymous caller can trigger (Play Integrity, DNS).
+    pub register_rate_limit_per_min: u32,
 
     /// Floor between two push attempts to the same (device, tag),
     /// seconds. Collapse below this floor bounds per-conversation
@@ -146,10 +158,18 @@ impl Config {
         let default_relay = crate::ssrf::normalize_relay_url(&default_relay)
             .map_err(|e| format!("PUSH_DEFAULT_RELAY is not a valid relay URL — {e}"))?;
 
-        let max_relays_per_device = parse_or("PUSH_MAX_RELAYS_PER_DEVICE", 8)?;
-        let max_relays_per_host = parse_or("PUSH_MAX_RELAYS_PER_HOST", 4)?;
-        let max_relays_global = parse_or("PUSH_MAX_RELAYS_GLOBAL", 50)?;
-        validate_relay_caps(max_relays_per_device, max_relays_global)?;
+        let limits = Limits {
+            max_tags_per_device: parse_or("PUSH_MAX_TAGS_PER_DEVICE", 16)?,
+            max_relays_per_tag: parse_or("PUSH_MAX_RELAYS_PER_TAG", 4)?,
+            max_relays_per_device: parse_or("PUSH_MAX_RELAYS_PER_DEVICE", 8)?,
+            max_relays_per_host: parse_or("PUSH_MAX_RELAYS_PER_HOST", 4)?,
+            max_relays_global: parse_or("PUSH_MAX_RELAYS_GLOBAL", 50)?,
+            register_rate_limit_per_min: parse_or("PUSH_REGISTER_RATE_LIMIT_PER_MIN", 60)?,
+            challenge_ttl_secs: parse_or("PUSH_CHALLENGE_TTL_SECS", 600)?,
+            stale_days: parse_or("PUSH_STALE_DAYS", 60)?,
+            session_max_skew_secs: parse_or("PUSH_SESSION_MAX_SKEW_SECS", 300)?,
+        };
+        limits.validate()?;
 
         Ok(Self {
             bind_addr,
@@ -161,17 +181,18 @@ impl Config {
             play_cert_sha256_digests,
             play_token_max_age_secs: parse_or("PUSH_PLAY_TOKEN_MAX_AGE_SECS", 600)?,
             allow_no_integrity: parse_or("PUSH_ALLOW_NO_INTEGRITY", false)?,
-            challenge_ttl_secs: parse_or("PUSH_CHALLENGE_TTL_SECS", 600)?,
+            challenge_ttl_secs: limits.challenge_ttl_secs,
             default_relay,
-            max_tags_per_device: parse_or("PUSH_MAX_TAGS_PER_DEVICE", 16)?,
-            max_relays_per_tag: parse_or("PUSH_MAX_RELAYS_PER_TAG", 4)?,
-            max_relays_per_device,
-            max_relays_per_host,
-            max_relays_global,
+            max_tags_per_device: limits.max_tags_per_device,
+            max_relays_per_tag: limits.max_relays_per_tag,
+            max_relays_per_device: limits.max_relays_per_device,
+            max_relays_per_host: limits.max_relays_per_host,
+            max_relays_global: limits.max_relays_global,
+            register_rate_limit_per_min: limits.register_rate_limit_per_min,
             min_interval_secs: parse_or("PUSH_MIN_INTERVAL_SECS", 30)?,
             jitter_max_secs: parse_or("PUSH_JITTER_MAX_SECS", 15)?,
-            stale_days: parse_or("PUSH_STALE_DAYS", 60)?,
-            session_max_skew_secs: parse_or("PUSH_SESSION_MAX_SKEW_SECS", 300)?,
+            stale_days: limits.stale_days,
+            session_max_skew_secs: limits.session_max_skew_secs,
         })
     }
 
@@ -225,14 +246,23 @@ Optional:
                                 hold (default: 8). Bounds a single device's
                                 contribution to the global pool; must not
                                 exceed PUSH_MAX_RELAYS_GLOBAL.
-  PUSH_MAX_RELAYS_PER_HOST      Distinct relay URLs one host may accumulate
-                                across all devices (default: 4). Stops one
-                                host amplifying itself across the pool by
-                                minting paths. One device: <= 8 hosts x <= 4
-                                URLs/host = <= 32 URLs.
+  PUSH_MAX_RELAYS_PER_HOST      Distinct relay URLs one DEVICE may register
+                                per host (default: 4). Stops a device minting
+                                paths to multiply its own footprint; scoped
+                                per device so nobody can block a popular host
+                                for everyone else. One device: <= 8 hosts x
+                                <= 4 URLs/host = <= 32 URLs.
   PUSH_MAX_RELAYS_GLOBAL        Distinct third-party relay URLs watched at
                                 once (default: 50). One WebSocket per URL, so
-                                this is the outbound socket bound.
+                                this is the outbound socket bound. A pool
+                                already over the cap may hold or shrink but
+                                never grow: a device's identical refresh or a
+                                shrink always succeeds, net growth is refused.
+  PUSH_REGISTER_RATE_LIMIT_PER_MIN
+                                Process-wide register/unregister calls
+                                admitted per minute (default: 60). Global by
+                                design — no per-IP state is ever kept; run
+                                per-source limits at the edge if needed.
   PUSH_MIN_INTERVAL_SECS        Floor between push attempts to one (device, tag)
                                 (default: 30)
   PUSH_JITTER_MAX_SECS          Random delay bound before each push (default: 15)
@@ -240,35 +270,117 @@ Optional:
                                 days (default: 60)
   PUSH_SESSION_MAX_SKEW_SECS    Freshness window for signed session timestamps
                                 (default: 300)
+
+Every cap, window, TTL, and day count above must be at least 1; zero
+does not disable a mechanism, it refuses or deletes everything, so
+boot refuses it instead.
 "#
     }
 }
 
-/// A per-device relay cap above the global cap would be a lie — it
-/// promises a device room the pool can never grant. Refused at boot,
-/// where the operator can fix the environment, not at first request.
-fn validate_relay_caps(per_device: usize, global: usize) -> Result<(), String> {
-    if per_device > global {
-        return Err(format!(
-            "PUSH_MAX_RELAYS_PER_DEVICE ({per_device}) must not exceed \
-             PUSH_MAX_RELAYS_GLOBAL ({global}): a single device cannot be \
-             promised more relays than the whole pool holds"
-        ));
+/// The numeric knobs whose misconfiguration is destructive rather
+/// than merely odd, gathered so boot can refuse them all in one
+/// place. A zero here is never a tuning choice: `stale_days = 0`
+/// deletes every registration on the first sweep, a zero skew, TTL or
+/// cap refuses every request, a zero rate limit refuses every
+/// register. Refused at boot, where the operator can fix the
+/// environment, not at first request (or first sweep).
+struct Limits {
+    max_tags_per_device: usize,
+    max_relays_per_tag: usize,
+    max_relays_per_device: usize,
+    max_relays_per_host: usize,
+    max_relays_global: usize,
+    register_rate_limit_per_min: u32,
+    challenge_ttl_secs: i64,
+    stale_days: i64,
+    session_max_skew_secs: i64,
+}
+
+impl Limits {
+    fn validate(&self) -> Result<(), String> {
+        let positives: [(&str, i64); 9] = [
+            ("PUSH_MAX_TAGS_PER_DEVICE", self.max_tags_per_device as i64),
+            ("PUSH_MAX_RELAYS_PER_TAG", self.max_relays_per_tag as i64),
+            ("PUSH_MAX_RELAYS_PER_DEVICE", self.max_relays_per_device as i64),
+            ("PUSH_MAX_RELAYS_PER_HOST", self.max_relays_per_host as i64),
+            ("PUSH_MAX_RELAYS_GLOBAL", self.max_relays_global as i64),
+            ("PUSH_REGISTER_RATE_LIMIT_PER_MIN", self.register_rate_limit_per_min as i64),
+            ("PUSH_CHALLENGE_TTL_SECS", self.challenge_ttl_secs),
+            ("PUSH_STALE_DAYS", self.stale_days),
+            ("PUSH_SESSION_MAX_SKEW_SECS", self.session_max_skew_secs),
+        ];
+        for (name, value) in positives {
+            if value < 1 {
+                return Err(format!(
+                    "{name} ({value}) must be at least 1 — zero or below does not \
+                     disable the mechanism, it refuses or deletes everything"
+                ));
+            }
+        }
+        // A per-device relay cap above the global cap would be a lie —
+        // it promises a device room the pool can never grant.
+        if self.max_relays_per_device > self.max_relays_global {
+            return Err(format!(
+                "PUSH_MAX_RELAYS_PER_DEVICE ({}) must not exceed \
+                 PUSH_MAX_RELAYS_GLOBAL ({}): a single device cannot be \
+                 promised more relays than the whole pool holds",
+                self.max_relays_per_device, self.max_relays_global
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn limits() -> Limits {
+        Limits {
+            max_tags_per_device: 16,
+            max_relays_per_tag: 4,
+            max_relays_per_device: 8,
+            max_relays_per_host: 4,
+            max_relays_global: 50,
+            register_rate_limit_per_min: 60,
+            challenge_ttl_secs: 600,
+            stale_days: 60,
+            session_max_skew_secs: 300,
+        }
+    }
+
     #[test]
     fn relay_caps_must_nest() {
-        assert!(validate_relay_caps(8, 50).is_ok());
-        assert!(validate_relay_caps(50, 50).is_ok());
-        let err = validate_relay_caps(51, 50).unwrap_err();
+        assert!(limits().validate().is_ok());
+        assert!(Limits { max_relays_per_device: 50, ..limits() }.validate().is_ok());
+        let err = Limits { max_relays_per_device: 51, ..limits() }.validate().unwrap_err();
         assert!(err.contains("PUSH_MAX_RELAYS_PER_DEVICE"));
         assert!(err.contains("PUSH_MAX_RELAYS_GLOBAL"));
+    }
+
+    #[test]
+    fn destructive_zeroes_are_refused_at_boot() {
+        let cases: [(&str, Limits); 9] = [
+            ("PUSH_MAX_TAGS_PER_DEVICE", Limits { max_tags_per_device: 0, ..limits() }),
+            ("PUSH_MAX_RELAYS_PER_TAG", Limits { max_relays_per_tag: 0, ..limits() }),
+            ("PUSH_MAX_RELAYS_PER_DEVICE", Limits { max_relays_per_device: 0, ..limits() }),
+            ("PUSH_MAX_RELAYS_PER_HOST", Limits { max_relays_per_host: 0, ..limits() }),
+            ("PUSH_MAX_RELAYS_GLOBAL", Limits { max_relays_global: 0, ..limits() }),
+            (
+                "PUSH_REGISTER_RATE_LIMIT_PER_MIN",
+                Limits { register_rate_limit_per_min: 0, ..limits() },
+            ),
+            ("PUSH_CHALLENGE_TTL_SECS", Limits { challenge_ttl_secs: 0, ..limits() }),
+            ("PUSH_STALE_DAYS", Limits { stale_days: 0, ..limits() }),
+            ("PUSH_SESSION_MAX_SKEW_SECS", Limits { session_max_skew_secs: 0, ..limits() }),
+        ];
+        for (name, case) in cases {
+            let err = case.validate().unwrap_err();
+            assert!(err.contains(name), "{name} zero must be refused; got: {err}");
+        }
+        let err = Limits { stale_days: -3, ..limits() }.validate().unwrap_err();
+        assert!(err.contains("PUSH_STALE_DAYS"));
     }
 }
 

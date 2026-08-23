@@ -8,6 +8,7 @@
 //! `requestHash` — when configured. Nothing here logs an IP, a token,
 //! or a tag above debug level.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -39,6 +40,12 @@ pub struct AppState {
     /// Fixed-window counter for the unauthenticated challenge
     /// endpoint: (window start, issues so far). See `challenge`.
     pub challenge_window: std::sync::Mutex<(OffsetDateTime, u32)>,
+    /// Fixed-window counter for the register/unregister endpoints:
+    /// (window start, requests admitted so far). Process-wide and
+    /// deliberately NOT per-IP — this service never reads or keeps a
+    /// client address; per-source limiting belongs at the operator's
+    /// edge. See `claim_register_slot`.
+    pub register_window: std::sync::Mutex<(OffsetDateTime, u32)>,
 }
 
 /// Issues per fixed one-minute window before `/v1/challenge` answers
@@ -200,10 +207,31 @@ struct UnregisterRequest {
     token_envelope: TokenEnvelope,
 }
 
+/// One admission from the fixed per-minute window shared by register
+/// and unregister. Before the session signature is even looked at,
+/// each of these requests can cost an outbound Play Integrity call
+/// and DNS lookups — without a budget the endpoint is an
+/// unauthenticated outbound amplifier. Split from the handlers so the
+/// window arithmetic is testable with an injected `now`.
+fn claim_register_slot(state: &AppState, now: OffsetDateTime) -> Result<(), Error> {
+    let mut window = state.register_window.lock().unwrap_or_else(|p| p.into_inner());
+    if now - window.0 >= time::Duration::minutes(1) {
+        *window = (now, 0);
+    }
+    if window.1 >= state.config.register_rate_limit_per_min {
+        return Err(Error::RateLimited(
+            "registration is throttled; retry shortly".into(),
+        ));
+    }
+    window.1 += 1;
+    Ok(())
+}
+
 async fn register(
     State(state): State<Arc<AppState>>,
     Json(request): Json<RegisterRequest>,
 ) -> Result<Json<RegisterResponse>, Error> {
+    claim_register_slot(&state, OffsetDateTime::now_utc())?;
     // Cheap syntactic validation first, before any crypto or network.
     // Two views of the subscription list: the wire shape feeds the
     // signature digest (the client signed exactly what it sent — no
@@ -258,6 +286,47 @@ async fn register(
             }
         }
     }
+    // The remaining per-device caps are just as deterministic from the
+    // request alone, so they too run before any crypto or network —
+    // an anonymous caller's refusal must cost no outbound call. The
+    // authoritative GLOBAL pool check stays inside the store
+    // transaction, which is the only place it cannot race.
+    let device_urls: BTreeSet<&str> = pairs
+        .iter()
+        .map(|(_, relay_url)| relay_url.as_str())
+        .filter(|relay_url| *relay_url != state.config.default_relay)
+        .collect();
+    // Distinct third-party hosts this device would hold. Bounds what
+    // one registration can add to the shared pool — and bounds the
+    // DNS lookups below to at most this many names.
+    let device_hosts: BTreeSet<&str> =
+        device_urls.iter().map(|relay_url| ssrf::relay_host(relay_url)).collect();
+    if device_hosts.len() > state.config.max_relays_per_device {
+        return Err(Error::Capacity(format!(
+            "at most {} distinct third-party relay hosts per device",
+            state.config.max_relays_per_device
+        )));
+    }
+    // Distinct URLs per host, counted over THIS DEVICE's set only.
+    // Paths are genuinely different endpoints, but a device must not
+    // mint paths to multiply its own footprint. Deliberately not a
+    // pool-wide count: that would let a handful of fabricated
+    // registrations block every other device from a popular host.
+    // Cross-device amplification stays bounded by the global URL cap.
+    {
+        let mut urls_per_host: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for relay_url in &device_urls {
+            let count = urls_per_host.entry(ssrf::relay_host(relay_url)).or_insert(0);
+            *count += 1;
+            if *count > state.config.max_relays_per_host {
+                return Err(Error::Capacity(format!(
+                    "at most {} distinct relay URLs per host",
+                    state.config.max_relays_per_host
+                )));
+            }
+        }
+    }
 
     let fcm_token = open_envelope(&state, &request.token_envelope)?;
     let challenge_bytes = decode_challenge(&request.challenge)?;
@@ -269,41 +338,43 @@ async fn register(
         &fcm_token,
         &digest,
     );
-    verify_user_signature(&request.user_key, &signed, &request.signature)?;
-    // Freshness and challenge validity only — both the signature and
+    // Freshness before the signature check — it is cheaper — and
+    // freshness and challenge validity ONLY: both the signature and
     // the challenge are CLAIMED last, inside the store write's
     // transaction, so a transient refusal (capacity, a relay that
     // briefly fails to resolve, a Google hiccup) does not burn them
     // and the client's retry of the identical body can succeed.
     check_session_freshness(&state, &request.timestamp)?;
+    verify_user_signature(&request.user_key, &signed, &request.signature)?;
     check_challenge_usable(&state, &request.challenge, "register")?;
+    // Everything deterministic has passed; only now may the request
+    // cost outbound calls — one Play Integrity round trip, then DNS.
     validate_integrity(&state, request.integrity_token.as_deref(), &signed).await?;
 
     // Only relays that pass the public-resolution check are accepted.
     // The watcher re-checks at every connect; this refusal at
     // registration is what gives the client an actionable error. The
-    // default relay is the operator's own and skips the lookup. The
-    // lookups run concurrently — serially, a request full of slow
-    // names could hold the handler for minutes.
-    let mut requested_relays: Vec<&String> =
-        pairs.iter().map(|(_, relay)| relay).collect();
-    requested_relays.sort();
-    requested_relays.dedup();
-    let lookups = requested_relays
-        .into_iter()
-        .filter(|relay| **relay != state.config.default_relay)
-        .map(|relay| ssrf::resolves_publicly(relay));
+    // default relay is the operator's own and skips the lookup.
+    // Resolution is a property of the HOST, so the lookups are deduped
+    // by host — the per-device host cap above bounds them to at most
+    // `max_relays_per_device` names. They run concurrently — serially,
+    // a request full of slow names could hold the handler for minutes.
+    let lookups = device_hosts
+        .iter()
+        .map(|host| format!("wss://{host}"))
+        .collect::<Vec<_>>();
+    let lookups = lookups.iter().map(|url| ssrf::resolves_publicly(url));
     futures_util::future::try_join_all(lookups).await.map_err(Error::RelayInvalid)?;
 
     let device_id = util::sha256_hex(&fcm_token);
     let encrypted_token = crypto::encrypt_for_storage(&fcm_token, &state.storage_key)
         .map_err(Error::Internal)?;
     // Everything fallible has passed. The store claims the signature
-    // and the challenge single-use, enforces the global relay cap, and
-    // writes the registration in ONE transaction: a concurrent
-    // registration cannot slip the pool past the cap between a check
-    // here and the write, and a capacity rollback un-claims both so
-    // the identical retry stays valid.
+    // and the challenge single-use, enforces the global relay cap
+    // (with its grandfather clause), and writes the registration in
+    // ONE transaction: a concurrent registration cannot slip the pool
+    // past the cap between a check here and the write, and a capacity
+    // rollback un-claims both so the identical retry stays valid.
     let now = OffsetDateTime::now_utc();
     state.store.upsert_registration(
         &device_id,
@@ -315,8 +386,6 @@ async fn register(
         &request.challenge,
         "register",
         now.unix_timestamp() - state.config.challenge_ttl_secs,
-        state.config.max_relays_per_device,
-        state.config.max_relays_per_host,
         state.config.max_relays_global,
         &state.config.default_relay,
     )?;
@@ -331,6 +400,9 @@ async fn unregister(
     State(state): State<Arc<AppState>>,
     Json(request): Json<UnregisterRequest>,
 ) -> Result<Json<serde_json::Value>, Error> {
+    // Shares the register window: the point is one budget on the
+    // whole unauthenticated registration surface.
+    claim_register_slot(&state, OffsetDateTime::now_utc())?;
     let fcm_token = open_envelope(&state, &request.token_envelope)?;
     let challenge_bytes = decode_challenge(&request.challenge)?;
     let signed = payload::unregister(
@@ -339,8 +411,8 @@ async fn unregister(
         &request.timestamp,
         &fcm_token,
     );
-    verify_user_signature(&request.user_key, &signed, &request.signature)?;
     check_session_freshness(&state, &request.timestamp)?;
+    verify_user_signature(&request.user_key, &signed, &request.signature)?;
     check_challenge_usable(&state, &request.challenge, "unregister")?;
     // No Play Integrity on unregister: proving control of the token
     // (the envelope decrypted, and the signature covers its content)

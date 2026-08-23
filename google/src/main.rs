@@ -145,6 +145,7 @@ async fn main() {
         storage_key,
         registrations_changed: tokio::sync::Notify::new(),
         challenge_window: std::sync::Mutex::new((time::OffsetDateTime::UNIX_EPOCH, 0)),
+        register_window: std::sync::Mutex::new((time::OffsetDateTime::UNIX_EPOCH, 0)),
     });
 
     // Watcher → dispatcher pipe: relay tasks emit matched tags, the
