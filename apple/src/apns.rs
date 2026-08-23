@@ -247,4 +247,20 @@ mod tests {
         // Once the floor has passed, the next 403 may clear again.
         assert!(remint_permitted(Some(first), first + REMINT_FLOOR));
     }
+
+    /// Retry-After is honored only in its delta-seconds form; the
+    /// http-date form and garbage are treated as absent — the normal
+    /// floor-and-jitter schedule is always a safe answer.
+    #[test]
+    fn retry_after_parses_seconds_and_treats_the_rest_as_absent() {
+        assert_eq!(parse_retry_after(Some("30")), Some(Duration::from_secs(30)));
+        assert_eq!(parse_retry_after(Some(" 120 ")), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after(Some("0")), Some(Duration::from_secs(0)));
+        assert_eq!(parse_retry_after(None), None);
+        assert_eq!(parse_retry_after(Some("")), None);
+        assert_eq!(parse_retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
+        assert_eq!(parse_retry_after(Some("-5")), None);
+        assert_eq!(parse_retry_after(Some("soon")), None);
+        assert_eq!(parse_retry_after(Some("1.5")), None);
+    }
 }
