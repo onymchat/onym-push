@@ -21,8 +21,9 @@
 //!   shared across relays: dispatch is scoped to (tag, relay), and a
 //!   shared LRU would let one relay's copy of a mirrored event
 //!   suppress the wake owed to devices subscribed on another. The
-//!   dispatcher's (device, tag) collapse is what keeps a mirrored
-//!   event to one push per device.
+//!   dispatcher's (device, tag) collapse plus its (event, device)
+//!   guard is what keeps a mirrored event to one push per device —
+//!   which is why every dispatched wake carries the event id.
 //! - A slot in the dedupe LRU is consumed only by events that MATCH a
 //!   watched tag — a relay streaming harvested event ids must not be
 //!   able to evict the ids of real, matched events.
@@ -132,7 +133,7 @@ impl SeenEvents {
 
 /// Owner task: reconcile relay tasks against the store on every
 /// registration change. Runs for the life of the process.
-pub async fn run_pool(state: Arc<AppState>, dispatch_tx: mpsc::Sender<(String, String)>) {
+pub async fn run_pool(state: Arc<AppState>, dispatch_tx: mpsc::Sender<(String, String, String)>) {
     let mut handles: HashMap<String, RelayHandle> = HashMap::new();
 
     loop {
@@ -150,7 +151,7 @@ pub async fn run_pool(state: Arc<AppState>, dispatch_tx: mpsc::Sender<(String, S
 
 fn reconcile(
     state: &Arc<AppState>,
-    dispatch_tx: &mpsc::Sender<(String, String)>,
+    dispatch_tx: &mpsc::Sender<(String, String, String)>,
     handles: &mut HashMap<String, RelayHandle>,
 ) {
     let mut desired = match state.store.relays_with_tags() {
@@ -212,7 +213,7 @@ async fn run_relay(
     url: String,
     is_default: bool,
     mut filters: watch::Receiver<BTreeSet<String>>,
-    dispatch_tx: mpsc::Sender<(String, String)>,
+    dispatch_tx: mpsc::Sender<(String, String, String)>,
 ) {
     let seen = Arc::new(Mutex::new(SeenEvents::default()));
     let mut backoff_secs: u64 = 1;
@@ -603,7 +604,7 @@ fn handle_event(
     relay_url: &str,
     tags: &BTreeSet<String>,
     open_subs: usize,
-    dispatch_tx: &mpsc::Sender<(String, String)>,
+    dispatch_tx: &mpsc::Sender<(String, String, String)>,
     seen: &Arc<Mutex<SeenEvents>>,
     dropped_wakes: &mut u64,
 ) -> FrameCredit {
@@ -676,7 +677,10 @@ fn handle_event(
         // false-dead teardown. A dropped wake is re-covered by the
         // next event for the tag plus the dispatcher's collapse — the
         // signal is "look", not a queue of messages.
-        if dispatch_tx.try_send((tag.to_string(), relay_url.to_string())).is_err() {
+        if dispatch_tx
+            .try_send((tag.to_string(), relay_url.to_string(), event_id.to_string()))
+            .is_err()
+        {
             *dropped_wakes += 1;
             if *dropped_wakes == 1 || dropped_wakes.is_multiple_of(100) {
                 // Fixed line, count only: no tags, no URLs.
