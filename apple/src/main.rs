@@ -122,6 +122,7 @@ async fn main() {
         envelope_public,
         storage_key,
         registrations_changed: tokio::sync::Notify::new(),
+        register_window: std::sync::Mutex::new((time::OffsetDateTime::now_utc(), 0)),
     });
 
     // Daily sweep of registrations whose client stopped refreshing

@@ -18,7 +18,14 @@ URLs) goes to the response body alone.
 - `GET /healthz`
 - `GET /v1/registration-key` — the X25519 key clients encrypt their
   APNs token to (`x25519-aes-256-gcm-v1`, HKDF salt
-  `onym-push-token-v1`).
+  `onym-push-token-v1`). Be precise about what this envelope defends
+  against: passive capture — a proxy buffer, a request log, a disk the
+  TLS terminator writes — never sees the bare token. It does NOT
+  defend against an active adversary who terminates TLS and serves a
+  key of their own: this endpoint is unauthenticated by design, so a
+  client cannot tell the operator's key from an interceptor's. That
+  bound is accepted — the envelope is defense in depth behind TLS, not
+  a substitute for it.
 - `POST /v1/register` — replace-all upsert of a device's subscription
   set. Authenticated by a single-use Ed25519 session signature
   (context `onym-push-register-v1`, mirrored byte-for-byte by
@@ -41,16 +48,36 @@ connect, not just at registration.
 Relay capacity is three nested caps, each in the unit it actually
 bounds. The global pool cap (`PUSH_MAX_RELAYS_GLOBAL`, default 50)
 counts distinct **URLs** — the watcher holds one outbound WebSocket
-per URL, so this cap is the socket bound. The per-host cap
-(`PUSH_MAX_RELAYS_PER_HOST`, default 4) bounds the distinct URLs any
-one host may accumulate across all devices, which is what stops a host
-minting paths to amplify itself across the global budget. The
-per-device cap (`PUSH_MAX_RELAYS_PER_DEVICE`, default 8,
-boot-validated to fit inside the global cap) counts distinct
-**hosts**. One device therefore holds at most 8 hosts × 4 URLs/host =
-32 URLs inside the 50-URL pool. The configured default relay URL is
-exempt from all of them. See the root README for why the per-device
-cap exists.
+per URL, so this cap is the socket bound. The per-device host cap
+(`PUSH_MAX_RELAYS_PER_DEVICE`, default 8, boot-validated to fit inside
+the global cap) counts distinct **hosts** one device may name. The
+per-host cap (`PUSH_MAX_RELAYS_PER_HOST`, default 4) bounds the
+distinct URLs **one device** may register per host — per device, not
+pool-wide, deliberately: a pool-wide count would let four fabricated
+registrations block every honest device from a popular host forever,
+while cross-device path amplification stays bounded by the global URL
+cap either way. One device therefore holds at most 8 hosts × 4
+URLs/host = 32 URLs inside the 50-URL pool. The configured default
+relay URL is exempt from all of them.
+
+Both per-device caps are deterministic from the request alone and are
+checked before the request is allowed to cost anything upstream
+(DeviceCheck, DNS). The global cap is checked inside the store
+transaction — the only raceless place — and grandfathers devices the
+pool grew around: an upsert is refused only if it would leave the pool
+both over the cap and larger than it already was, so a well-behaved
+device's periodic replace-all refresh (or a shrink, or a no-net-growth
+swap) always succeeds. The invariant: an over-cap pool can only shrink
+or hold, never grow.
+
+The whole register/unregister surface sits behind a process-wide
+fixed-window rate limit (`PUSH_REGISTER_RATE_LIMIT_PER_MIN`, default
+60; HTTP 429, code `capacity`) — before it, an anonymous caller could
+use each request to trigger an outbound DeviceCheck call plus DNS
+lookups. The limiter is global, not per-IP, on purpose: this service
+never reads or keeps a client address, so per-source limiting belongs
+at the operator's edge (Caddy), not here. See the root README for why
+the per-device cap exists.
 
 ## Configuration
 

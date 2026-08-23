@@ -19,6 +19,16 @@ pub struct Store {
 }
 
 impl Store {
+    /// Take the connection, recovering from a poisoned mutex. A panic
+    /// in one request must not turn into a 500 for every request after
+    /// it: SQLite rolls an open transaction back when its guard drops,
+    /// so the connection behind a poisoned lock is still consistent —
+    /// the poison flag records that a panic happened, not that the
+    /// data is suspect.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn open(path: &str) -> Result<Self, Error> {
         let conn = Connection::open(path)
             .map_err(|e| Error::Internal(format!("open store at {path}: {e}")))?;
@@ -33,6 +43,8 @@ impl Store {
     }
 
     #[cfg(test)]
+    // Consumed by the tests stage of the stack.
+    #[allow(dead_code)]
     pub fn in_memory() -> Result<Self, Error> {
         let conn = Connection::open_in_memory()
             .map_err(|e| Error::Internal(format!("open in-memory store: {e}")))?;
@@ -51,7 +63,7 @@ impl Store {
     /// the moderation backend's README documents how that kills a
     /// deployment.
     fn migrate(&self) -> Result<(), Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock();
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS devices (
@@ -94,29 +106,31 @@ impl Store {
     /// changes are all this one idempotent call. An empty `subs` keeps
     /// the device row (push stays enabled) with nothing watched.
     ///
-    /// The relay caps are enforced HERE, inside the transaction — a
-    /// check outside it would race a concurrent registration into the
-    /// pool. Three caps, each denominated in the unit it actually
-    /// bounds:
+    /// The GLOBAL relay cap is enforced HERE, inside the transaction —
+    /// a check outside it would race a concurrent registration into
+    /// the pool. It counts distinct URLs, because the watcher spawns
+    /// one task and one WebSocket per URL — a host-denominated global
+    /// cap would claim to bound the pool while letting one host's
+    /// fifty paths hold fifty sockets. This is the real bound on
+    /// outbound WebSockets. (The per-device caps — hosts per device,
+    /// URLs per host per device — are deterministic from the request
+    /// alone and live in the handler, before any network call.)
     ///
-    /// - `max_relays_global` counts distinct URLs, because the watcher
-    ///   spawns one task and one WebSocket per URL — a host-denominated
-    ///   global cap would claim to bound the pool while letting one
-    ///   host's fifty paths hold fifty sockets. This is the real bound
-    ///   on outbound WebSockets.
-    /// - `max_relays_per_host` counts distinct URLs per host, across
-    ///   all devices: paths ARE genuinely different endpoints to dial,
-    ///   but no host may amplify itself across the pool budget by
-    ///   minting paths. This is what answers path amplification.
-    /// - `max_relays_per_device` counts distinct HOSTS one device may
-    ///   name (hygiene plus a bound on what one registration can add).
+    /// The cap grandfathers a device the rest of the pool grew around:
+    /// the upsert is refused only if it would leave the pool BOTH over
+    /// the cap AND larger than it already was. A pure refresh, a
+    /// shrink, or a swap that does not net-grow an over-cap pool
+    /// always succeeds — a well-behaved device's periodic replace-all
+    /// refresh must never be starved into `delete_stale` by what other
+    /// devices did meanwhile. The invariant: an over-cap pool can only
+    /// shrink or hold, never grow.
     ///
-    /// The global and per-host counts are taken after this device's
-    /// own rows are deleted, so a rotation {A,B}→{C,D} near capacity is
-    /// measured against the pool it would actually leave behind, not
-    /// charged for relays it is giving up. `exempt_relay` (the
-    /// operator's default relay URL, normalized) never counts toward
-    /// any cap — the exact URL, not its whole host.
+    /// The count is taken over the pool the upsert would leave behind
+    /// (this device's old rows replaced by its new set), so a rotation
+    /// {A,B}→{C,D} near capacity is measured against what it actually
+    /// costs, not charged for relays it is giving up. `exempt_relay`
+    /// (the operator's default relay URL, normalized) never counts —
+    /// the exact URL, not its whole host.
     ///
     /// The single-use session claim also happens in this transaction:
     /// a capacity rollback un-claims the signature with everything
@@ -130,24 +144,10 @@ impl Store {
         now: i64,
         signature: &str,
         signature_retain_before: i64,
-        max_relays_per_device: usize,
-        max_relays_per_host: usize,
         max_relays_global: usize,
         exempt_relay: &str,
     ) -> Result<(), Error> {
-        // This device's own ask, by host, before touching the pool:
-        // refusing it early keeps the message specific to the device.
-        let device_hosts: BTreeSet<&str> = subs
-            .iter()
-            .filter(|(_, relay_url)| relay_url != exempt_relay)
-            .map(|(_, relay_url)| crate::ssrf::relay_host(relay_url))
-            .collect();
-        if device_hosts.len() > max_relays_per_device {
-            return Err(Error::Capacity(format!(
-                "at most {max_relays_per_device} distinct third-party relay hosts per device"
-            )));
-        }
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock();
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM seen_signatures WHERE seen_at < ?1",
@@ -168,39 +168,39 @@ impl Store {
                  refreshed_at = excluded.refreshed_at",
             params![device_id, encrypted_token, now],
         )?;
+        // The pool as it stands, this device's old rows included —
+        // the baseline the grandfather clause compares against.
+        let mut pool_before: BTreeSet<String> = {
+            let mut stmt = tx.prepare("SELECT DISTINCT relay_url FROM subscriptions")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        pool_before.remove(exempt_relay);
         tx.execute("DELETE FROM subscriptions WHERE device_id = ?1", params![device_id])?;
         // The pool this upsert would leave behind, by URL: everyone
         // else's relays (this device's old rows are gone) plus the new
         // set. URLs, because each distinct URL is one watcher task
         // holding one WebSocket — this count IS the socket count.
-        let mut pool: BTreeSet<String> = {
+        let mut pool_after: BTreeSet<String> = {
             let mut stmt = tx.prepare("SELECT DISTINCT relay_url FROM subscriptions")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<_, _>>()?
         };
         for (_, relay_url) in subs {
-            pool.insert(relay_url.clone());
+            pool_after.insert(relay_url.clone());
         }
-        pool.remove(exempt_relay);
-        if pool.len() > max_relays_global {
+        pool_after.remove(exempt_relay);
+        // Refuse only what would leave the pool over the cap AND
+        // larger than it already was. Growth into a full pool is what
+        // the cap exists to stop; a refresh, shrink, or even swap of
+        // an already-over-cap pool must succeed, or a device the pool
+        // grew around starves until delete_stale kills it. Invariant:
+        // an over-cap pool can only shrink or hold, never grow.
+        if pool_after.len() > max_relays_global && pool_after.len() > pool_before.len() {
             // Dropping the transaction rolls everything back, the
             // signature claim included.
             return Err(Error::Capacity(format!(
                 "the service watches at most {max_relays_global} third-party relay URLs and is full"
-            )));
-        }
-        // Per-host, over the same post-upsert pool: no host may
-        // accumulate more distinct URLs than the per-host cap, however
-        // many devices contributed them. This is the path-amplification
-        // bound — without it, one host's paths could fill the whole
-        // URL-denominated global budget.
-        let mut per_host: BTreeMap<&str, usize> = BTreeMap::new();
-        for url in &pool {
-            *per_host.entry(crate::ssrf::relay_host(url)).or_default() += 1;
-        }
-        if per_host.values().any(|&count| count > max_relays_per_host) {
-            return Err(Error::Capacity(format!(
-                "at most {max_relays_per_host} distinct relay URLs per host"
             )));
         }
         for (tag, relay_url) in subs {
@@ -223,7 +223,7 @@ impl Store {
 
     /// Returns whether the device existed.
     pub fn delete_device(&self, device_id: &str) -> Result<bool, Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM push_state WHERE device_id = ?1", params![device_id])?;
         // Explicit, though CASCADE also covers it: the foreign_keys
@@ -239,8 +239,10 @@ impl Store {
 
     /// Every relay with at least one registered tag, with the tag set
     /// to watch on it. Drives the relay pool.
+    // Consumed by the watcher stage of the stack.
+    #[allow(dead_code)]
     pub fn relays_with_tags(&self) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock();
         let mut stmt = conn.prepare("SELECT relay_url, tag FROM subscriptions")?;
         let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let rows = stmt.query_map([], |row| {
@@ -257,8 +259,10 @@ impl Store {
     /// inside `upsert_registration`'s transaction; this query remains
     /// for tests asserting the pool's exact content.
     #[cfg(test)]
+    // Consumed by the tests stage of the stack.
+    #[allow(dead_code)]
     pub fn distinct_relays(&self) -> Result<BTreeSet<String>, Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock();
         let mut stmt = conn.prepare("SELECT DISTINCT relay_url FROM subscriptions")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut set = BTreeSet::new();
@@ -271,8 +275,10 @@ impl Store {
     /// Devices subscribed to a tag on any relay: `(device_id,
     /// encrypted_token)`. The dispatcher pushes per device, not per
     /// relay — an event seen on two relays is one notification.
+    // Consumed by the dispatch stage of the stack.
+    #[allow(dead_code)]
     pub fn devices_for_tag(&self, tag: &str) -> Result<Vec<(String, Vec<u8>)>, Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT DISTINCT d.device_id, d.encrypted_token
              FROM subscriptions s JOIN devices d ON d.device_id = s.device_id
@@ -290,8 +296,10 @@ impl Store {
 
     // ─── Push bookkeeping ────────────────────────────────────────────
 
+    // Consumed by the dispatch stage of the stack.
+    #[allow(dead_code)]
     pub fn last_pushed_at(&self, device_id: &str, tag: &str) -> Result<i64, Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock();
         let value = conn
             .query_row(
                 "SELECT last_pushed_at FROM push_state WHERE device_id = ?1 AND tag = ?2",
@@ -302,8 +310,10 @@ impl Store {
         Ok(value.unwrap_or(0))
     }
 
+    // Consumed by the dispatch stage of the stack.
+    #[allow(dead_code)]
     pub fn set_last_pushed(&self, device_id: &str, tag: &str, now: i64) -> Result<(), Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock();
         conn.execute(
             "INSERT INTO push_state (device_id, tag, last_pushed_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(device_id, tag) DO UPDATE SET last_pushed_at = excluded.last_pushed_at",
@@ -318,7 +328,7 @@ impl Store {
     /// re-registers periodically while push is enabled, so anything
     /// this old is an uninstalled app or a rotated token.
     pub fn delete_stale(&self, refreshed_before: i64) -> Result<usize, Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock();
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM push_state WHERE device_id IN
@@ -348,7 +358,7 @@ impl Store {
         now: i64,
         retain_before: i64,
     ) -> Result<bool, Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock();
         conn.execute("DELETE FROM seen_signatures WHERE seen_at < ?1", params![retain_before])?;
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO seen_signatures (signature, seen_at) VALUES (?1, ?2)",

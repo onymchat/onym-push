@@ -37,6 +37,12 @@ pub enum Error {
     #[error("capacity: {0}")]
     Capacity(String),
 
+    /// The process-wide request budget for an endpoint is spent for
+    /// this window. Retrying shortly can succeed; the client changes
+    /// nothing about its request.
+    #[error("rate limited: {0}")]
+    RateLimited(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -47,7 +53,10 @@ impl Error {
             Error::BadRequest(_) => "bad_request",
             Error::SignatureInvalid(_) => "signature_invalid",
             Error::RelayInvalid(_) => "relay_invalid",
-            Error::Capacity(_) => "capacity",
+            // Same code as Capacity: to the client both mean "the
+            // service is full, retry later", and a new code would need
+            // a client release to decode.
+            Error::Capacity(_) | Error::RateLimited(_) => "capacity",
             Error::Internal(_) => "internal_error",
         }
     }
@@ -57,6 +66,7 @@ impl Error {
             Error::BadRequest(_) | Error::RelayInvalid(_) => StatusCode::BAD_REQUEST,
             Error::SignatureInvalid(_) => StatusCode::UNAUTHORIZED,
             Error::Capacity(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Error::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

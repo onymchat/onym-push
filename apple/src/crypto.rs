@@ -182,6 +182,8 @@ pub fn encrypt_for_storage(plaintext: &[u8], storage_key: &[u8; 32]) -> Result<V
 }
 
 /// Decrypt data encrypted with `encrypt_for_storage`.
+// Consumed by the dispatch stage of the stack.
+#[allow(dead_code)]
 pub fn decrypt_from_storage(combined: &[u8], storage_key: &[u8; 32]) -> Result<Vec<u8>, String> {
     if combined.len() < 12 + 16 {
         return Err("encrypted data too short".to_string());

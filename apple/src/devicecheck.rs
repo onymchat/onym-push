@@ -87,6 +87,8 @@ impl DeviceCheck {
     }
 
     #[cfg(test)]
+    // Consumed by the tests stage of the stack.
+    #[allow(dead_code)]
     pub(crate) fn for_tests(base_url: String) -> Self {
         // The PKCS#8 body is stored bare and wrapped into PEM at
         // runtime, so no `BEGIN PRIVATE KEY` armor sits in the source

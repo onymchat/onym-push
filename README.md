@@ -56,10 +56,14 @@ rather than one request. Each cap is denominated in the unit it actually
 bounds: the global cap (`PUSH_MAX_RELAYS_GLOBAL`, default 50) counts distinct
 **URLs**, because the watcher holds one WebSocket per URL — it is the real
 socket bound; the per-host cap (`PUSH_MAX_RELAYS_PER_HOST`, default 4) bounds
-how many distinct URLs one host may accumulate across all devices, so a host
-cannot amplify itself across the budget by minting paths; the per-device cap
-counts distinct **hosts**. The arithmetic nests: one device ≤ 8 hosts × ≤ 4
-URLs/host = ≤ 32 URLs, inside a global pool of ≤ 50 URLs. The actual
+how many distinct URLs **one device** may register per host, so a device
+cannot mint paths to multiply its own footprint — per device rather than
+pool-wide, because a pool-wide count would let a handful of fabricated
+registrations block every honest device from a popular host forever, while
+cross-device path amplification stays bounded by the URL-denominated global
+cap either way; the per-device cap counts distinct **hosts**. The arithmetic
+nests: one device ≤ 8 hosts × ≤ 4 URLs/host = ≤ 32 URLs, inside a global pool
+of ≤ 50 URLs. The actual
 security bound remains the global relay cap plus required attestation: filling
 the pool takes at least one genuine Apple device, and the pool can never exceed
 its configured size. A
@@ -67,4 +71,12 @@ determined attested abuser can still fill the third-party-relay pool for
 everyone. The degraded state is "no third-party relays for anyone" — service on
 the default relay is unaffected. A capacity refusal consumes nothing: the
 session signature stays unclaimed, so a legitimate retry of the identical
-request succeeds once room exists.
+request succeeds once room exists. And a device the pool grew around is
+grandfathered rather than starved: the global cap refuses an upsert only if it
+would leave the pool both over the cap and larger than it already was, so a
+pure refresh, a shrink, or a no-net-growth swap always succeeds — an over-cap
+pool can only shrink or hold, never grow. The unauthenticated registration
+surface itself sits behind a process-wide fixed-window rate limit
+(`PUSH_REGISTER_RATE_LIMIT_PER_MIN`) — global rather than per-IP, because
+these services never read or keep a client address; per-source limits belong
+at the operator's edge.
