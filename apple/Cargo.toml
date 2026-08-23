@@ -32,8 +32,12 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 hkdf = "0.12"
 rand = "0.8"
 url = "2"
-# Concurrent DNS pre-checks on the register path.
+# The relay watcher (one outbound WebSocket per registered relay) and
+# the register path's concurrent DNS pre-checks.
+tokio-tungstenite = { version = "0.23", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
+# DelayQueue for the jitter/collapse dispatcher.
+tokio-util = { version = "0.7", features = ["time"] }
 thiserror = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -140,7 +140,12 @@ impl DeviceCheck {
             .json(&body)
             .send()
             .await
-            .map_err(|e| Error::Internal(format!("query_two_bits unreachable: {e}")))?;
+            // without_url as hygiene: this URL carries no secret, but
+            // no reqwest error in this crate stringifies with its URL
+            // attached.
+            .map_err(|e| {
+                Error::Internal(format!("query_two_bits unreachable: {}", e.without_url()))
+            })?;
 
         let status = response.status();
         if status.is_success() {

@@ -75,11 +75,11 @@ pub struct Config {
     pub max_relays_per_host: usize,
     pub max_relays_global: usize,
 
-    /// Floor between two pushes to the same (device, tag), seconds.
-    /// Collapse below this floor is what denies the operator (and
-    /// Apple) per-message resolution.
-    // Consumed by the watcher/dispatch stage of the stack.
-    #[allow(dead_code)]
+    /// Floor between two push attempts to the same (device, tag),
+    /// seconds. Collapse below this floor bounds per-conversation
+    /// timing resolution at normal cadence; messages spaced wider than
+    /// the floor still each earn a (jittered) push, which is why the
+    /// default is 30 rather than a token few seconds.
     pub min_interval_secs: u64,
     /// Upper bound of the uniform random delay before each push,
     /// seconds. Jitter is the defense against inferring co-membership
@@ -162,7 +162,7 @@ impl Config {
             max_relays_per_host: limits.max_relays_per_host,
             max_relays_global: limits.max_relays_global,
             register_rate_limit_per_min: limits.register_rate_limit_per_min,
-            min_interval_secs: parse_or("PUSH_MIN_INTERVAL_SECS", 5)?,
+            min_interval_secs: parse_or("PUSH_MIN_INTERVAL_SECS", 30)?,
             jitter_max_secs: parse_or("PUSH_JITTER_MAX_SECS", 15)?,
             stale_days: limits.stale_days,
             session_max_skew_secs: limits.session_max_skew_secs,
@@ -233,8 +233,8 @@ Optional:
                                 admitted per minute (default: 60). Global by
                                 design — no per-IP state is ever kept; run
                                 per-source limits at the edge if needed.
-  PUSH_MIN_INTERVAL_SECS        Floor between pushes to one (device, tag)
-                                (default: 5)
+  PUSH_MIN_INTERVAL_SECS        Floor between push attempts to one (device, tag)
+                                (default: 30)
   PUSH_JITTER_MAX_SECS          Random delay bound before each push (default: 15)
   PUSH_STALE_DAYS               Drop registrations not refreshed for this many
                                 days (default: 60)

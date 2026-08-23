@@ -40,8 +40,12 @@ Cannot: message content, sender identity, group membership tables, user keys.
 
 Can (residual, documented deliberately): the inbox-tag ↔ push-token mapping
 (that is the service's one table); which relays a device registered; coarse
-per-tag traffic timing, blurred by jitter and collapse. No request IPs and no
-tags are written to logs at the default level.
+per-tag traffic timing, blurred by jitter and collapse. Be precise about the
+blur: bursts inside the per-(device, tag) floor (`PUSH_MIN_INTERVAL_SECS`,
+default 30s) collapse to one push, but messages spaced wider than the floor
+each earn their own jittered push — the floor bounds resolution at normal
+conversation cadence, it does not hide per-message timing below it. No request
+IPs and no tags are written to logs at the default level.
 
 Residual risk, accepted deliberately: registration abuse of the bounded global
 relay pool. Be precise about what bounds it. A "device" here is
